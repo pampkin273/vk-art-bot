@@ -52,6 +52,7 @@ bot = Bot(TOKEN)
 
 
 order_records = {}
+result_deliveries_in_progress: set[str] = set()
 ORDER_STORE = os.path.join(os.path.dirname(__file__), "orders.json")
 WISH_STORE = os.path.join(os.path.dirname(__file__), "wishes.json")
 PROFILE_STORE = os.path.join(os.path.dirname(__file__), "customer_profiles.json")
@@ -68,13 +69,14 @@ def get_random_id() -> int:
     return random.randint(1, 2**31 - 1)
 
 
-def safe_save_json(file_path: str, data: dict) -> None:
+def safe_save_json(file_path: str, data: dict) -> bool:
     """Безопасное сохранение данных в JSON с защитой от сбоев на Windows."""
     temporary_path = f"{file_path}.tmp"
     try:
         with open(temporary_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(temporary_path, file_path)
+        return True
     except Exception as error:
         print(f"[ERROR] Не удалось сохранить {file_path}: {error}")
         if os.path.exists(temporary_path):
@@ -82,6 +84,7 @@ def safe_save_json(file_path: str, data: dict) -> None:
                 os.remove(temporary_path)
             except OSError:
                 pass
+        return False
 
 
 def normalize(text: Optional[str]) -> str:
@@ -114,9 +117,9 @@ def load_order_records() -> dict:
         return {}
 
 
-def save_order_records() -> None:
+def save_order_records() -> bool:
     """Сохранить заказы, чтобы статусы переживали перезапуск."""
-    safe_save_json(ORDER_STORE, order_records)
+    return safe_save_json(ORDER_STORE, order_records)
 
 
 order_records = load_order_records()
@@ -2289,34 +2292,35 @@ async def forward_artist_result(message: Message):
     # Ищем заказ по 8-значному hex-идентификатору
     order_id = None
     order = None
+    first_match_position = len(combined_text)
 
     for candidate_id, record in order_records.items():
-        if record.get("status") != "in_progress":
+        if record.get("status") not in {"in_progress", "completed"}:
             continue
         short_id = candidate_id[:8]
-        if re.search(rf"(?:Номер заказа:\s*|заказа\s+|#){re.escape(short_id)}\b", combined_text, re.IGNORECASE):
+        match = re.search(
+            rf"(?:Номер заказа:\s*|заказа\s+|#){re.escape(short_id)}\b", combined_text, re.IGNORECASE
+        )
+        if match and match.start() < first_match_position:
             order_id = candidate_id
             order = record
-            break
+            first_match_position = match.start()
 
     if order_id is None or order is None:
         return
 
     # Проверяем художника
-    if order.get("artist_id") and order["artist_id"] != message.from_id:
+    if order.get("artist_id") != message.from_id:
         await message.answer(
             "Отправить результат может только художник, принявший заказ."
         )
         return
 
-    if order.get("status") == "waiting":
-        await message.answer(
-            "Этот заказ ещё не принят в работу. Сначала нажмите кнопку «Принять заказ»."
-        )
-        return
-
     if order.get("result_sent"):
         await message.answer("Результат этого заказа уже отправлен заказчику.")
+        return
+
+    if order_id in result_deliveries_in_progress:
         return
 
     result_attachments = get_photo_attachments(message)
@@ -2333,12 +2337,40 @@ async def forward_artist_result(message: Message):
     if result_text:
         customer_message += f"\n\n{result_text}"
 
+    # Повтор после таймаута или перезапуска должен отправлять тот же запрос VK.
+    random_id = order.get("result_random_id")
+    delivery = order.get("result_delivery")
+    if delivery is None:
+        delivery = {
+            "message": customer_message,
+            "attachment": ",".join(result_attachments) or None,
+        }
+        order["result_delivery"] = delivery
+        generated_random_id = random_id is None
+        if generated_random_id:
+            random_id = get_random_id()
+            order["result_random_id"] = random_id
+        if not save_order_records():
+            del order["result_delivery"]
+            if generated_random_id:
+                del order["result_random_id"]
+            await message.answer("Не удалось сохранить данные доставки. Попробуйте ещё раз.")
+            return
+    elif random_id is None:
+        random_id = get_random_id()
+        order["result_random_id"] = random_id
+        if not save_order_records():
+            del order["result_random_id"]
+            await message.answer("Не удалось сохранить данные доставки. Попробуйте ещё раз.")
+            return
+
+    result_deliveries_in_progress.add(order_id)
     try:
         await bot.api.messages.send(
             peer_id=order["customer_id"],
-            random_id=get_random_id(),
-            message=customer_message,
-            attachment=",".join(result_attachments) or None,
+            random_id=random_id,
+            message=delivery["message"],
+            attachment=delivery["attachment"],
         )
     except Exception as error:
         print(
@@ -2349,6 +2381,8 @@ async def forward_artist_result(message: Message):
             "Не удалось передать результат заказчику. Попробуйте ещё раз."
         )
         return
+    finally:
+        result_deliveries_in_progress.discard(order_id)
 
     order["status"] = "completed"
     order["result_sent"] = True

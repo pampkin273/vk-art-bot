@@ -23,9 +23,11 @@ function server() {
   const publications = new Set();
   const requests = [];
   let failNext = false;
+  let loseResponse = false;
   return {
     requests,
     fail() { failNext = true; },
+    loseNextResponse() { loseResponse = true; },
     async fetch(url, options) {
       requests.push({ url, ...options });
       if (failNext) {
@@ -48,6 +50,10 @@ function server() {
       if (options.method === 'DELETE') {
         items = items.filter(item => item.id !== Number(url.split('/').pop()));
         revision++;
+      }
+      if (loseResponse) {
+        loseResponse = false;
+        throw new TypeError('response lost after commit');
       }
       return { ok: true, json: async () => JSON.parse(JSON.stringify({ items, revision })) };
     }
@@ -130,6 +136,18 @@ test('failed request retains its publication key across browser reload', async (
   assert.equal((await reloaded.eval('client.list()')).items.length, 1);
 });
 
+test('lost acknowledgement after commit can be retried after reload without duplicating lots', async () => {
+  const backend = server();
+  const local = storage();
+  const first = browser(backend, 101, local);
+  backend.loseNextResponse();
+  await assert.rejects(first.eval("client.publish('Первый', [{title: 'Меч', category: 'weapon'}])"));
+  const reloaded = browser(backend, 101, local);
+  const snapshot = await reloaded.eval("client.publish('Первый', [{title: 'Меч', category: 'weapon'}])");
+  assert.equal(snapshot.items.length, 1);
+  assert.equal(JSON.parse(backend.requests[0].body).requestId, JSON.parse(backend.requests[1].body).requestId);
+});
+
 test('form clears only after server confirmation and keeps input on failure', async () => {
   const backend = server();
   const app = browser(backend, 101, storage(), true);
@@ -186,4 +204,18 @@ test('legacy lots are drafts until explicitly imported and other users lots stay
   assert.equal(app.eval('marketItems.length'), 1);
   assert.equal(app.eval('marketItems[0].title'), 'Старый меч');
   assert.equal(JSON.parse(local.getItem('dhatelle_market_items'))[0].seller, 'Другой');
+});
+
+test('legacy migration respects explicit owner IDs when names match', async () => {
+  const legacy = [
+    {id: 1, seller: 'Продавец', sellerContact: '@id101', title: 'Свой', category: 'weapon'},
+    {id: 2, seller: 'Продавец', sellerContact: '@id102', title: 'Чужой контакт', category: 'weapon'},
+    {id: 3, seller: 'Продавец', sellerId: 103, title: 'Чужой ID', category: 'weapon'}
+  ];
+  const local = storage({ dhatelle_market_items: JSON.stringify(legacy) });
+  const app = browser(server(), 101, local, true);
+  await app.eval('importLegacyMarketLots()');
+  assert.equal(app.eval('marketItems.length'), 1);
+  assert.equal(app.eval('marketItems[0].title'), 'Свой');
+  assert.equal(JSON.parse(local.getItem('dhatelle_market_items')).length, 2);
 });

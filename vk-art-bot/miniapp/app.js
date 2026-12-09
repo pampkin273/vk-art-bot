@@ -332,10 +332,14 @@ function applyMarketSnapshot(snapshot) {
 
 function legacyMarketLots() {
   if (currentUserId <= 0) return [];
-  return loadLegacyMarketItems().filter(item =>
-    item.sellerContact === `@id${currentUserId}` ||
-    (currentUserId > 0 && item.seller === currentUserName)
-  );
+  return loadLegacyMarketItems().filter(item => {
+    if (item.sellerId !== undefined && item.sellerId !== null) {
+      return Number(item.sellerId) === currentUserId;
+    }
+    const contactId = String(item.sellerContact || '').trim().match(/^@?(?:id)?(\d+)$/i);
+    if (contactId) return Number(contactId[1]) === currentUserId;
+    return item.seller === currentUserName;
+  });
 }
 
 function updateLegacyMarketButton() {

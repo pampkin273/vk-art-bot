@@ -123,6 +123,18 @@ test('independent browsers read the same published lot and observe deletion', as
   assert.equal((await second.eval('client.list()')).items.length, 0);
 });
 
+test('native fetch receives the browser global as its receiver', async () => {
+  const app = browser(server(), 101);
+  app.eval(`
+    globalThis.fetch = function () {
+      if (this !== globalThis) throw new TypeError('Illegal invocation');
+      return Promise.resolve({ok: true, json: async () => ({items: [], revision: 0})});
+    };
+    const nativeClient = new MarketClient({launchParams: window.location.search});
+  `);
+  assert.equal((await app.eval('nativeClient.list()')).revision, 0);
+});
+
 test('failed request retains its publication key across browser reload', async () => {
   const backend = server();
   const local = storage();

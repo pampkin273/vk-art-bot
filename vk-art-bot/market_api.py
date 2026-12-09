@@ -122,7 +122,7 @@ def snapshot(db):
     return {"items": items, "revision": revision}
 
 
-def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=()):
+def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), serve_static=True):
     if not secret or not app_id:
         raise ValueError("Задайте VK_APP_SECRET и VK_APP_ID.")
     initialize_database(database_path)
@@ -212,7 +212,8 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=()):
     app.router.add_route("DELETE", "/api/market/{lot_id:[0-9]+}", market)
     app.router.add_route("OPTIONS", "/api/market/{lot_id:[0-9]+}", market)
     app.router.add_get("/", index)
-    app.router.add_static("/", ROOT / "miniapp")
+    if serve_static:
+        app.router.add_static("/", ROOT / "miniapp")
     return app
 
 

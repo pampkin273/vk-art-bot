@@ -59,7 +59,8 @@ global.localStorage = {
 };
 
 // Загружаем код app.js
-const appCode = fs.readFileSync('C:/Users/user/Desktop/vk-art-bot/miniapp/app.js', 'utf8');
+global.MarketClient = class MarketClient {};
+const appCode = fs.readFileSync(require('path').join(__dirname, 'miniapp', 'app.js'), 'utf8');
 
 // Выполняем код в контексте
 try {

@@ -203,6 +203,11 @@ const mockElements = {
 };
 
 const context = {
+  MarketClient: class {
+    async publish(seller, lots) {
+      return { revision: 1, items: lots.map((lot, index) => ({ ...lot, id: index + 1, seller, sellerId: 0 })) };
+    }
+  },
   URLSearchParams: global.URLSearchParams,
   window: {
     location: { search: '', hostname: 'localhost' },
@@ -259,6 +264,7 @@ function assert(desc, condition) {
 // ==========================================
 // TEST SUITE 1: LOT BUILDER BUGS
 // ==========================================
+async function runTests() {
 console.log('--- TEST SUITE 1: Multi-Lot Builder Fixes ---');
 
 // Test 1.1: Container clearing on openCreateLotModal (BUG-05)
@@ -290,7 +296,7 @@ assert(
 
 // Test 1.4: publishAllLots clears form and resets builder (BUG-07)
 const lotsBefore = evalIn('marketItems.length');
-evalIn('publishAllLots();');
+await evalIn('publishAllLots();');
 assert(
   'BUG-07 Fix: publishAllLots adds items, resets builder rows, and closes modal',
   evalIn('marketItems.length') > lotsBefore &&
@@ -588,3 +594,9 @@ if (failCount > 0) {
 } else {
   process.exit(0);
 }
+}
+
+runTests().catch(error => {
+  console.error(error);
+  process.exit(1);
+});

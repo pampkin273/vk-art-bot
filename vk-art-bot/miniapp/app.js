@@ -103,6 +103,7 @@ function switchTab(tabId) {
   if (tabId === 'tab-admin') {
     renderAdminPanel();
   }
+  if (tabId === 'tab-market') refreshMarket();
 
   const content = document.querySelector('.app-content');
   if (content) content.scrollTop = 0;
@@ -296,26 +297,112 @@ function renderUserOrders() {
 // pants (Штанишки), legs (Ноги), mod (Моды), limit (Коллекционки), misc (Разное)
 
 function loadMarketItems() {
+  return marketItems;
+}
+
+function loadLegacyMarketItems() {
   try {
     const saved = localStorage.getItem('dhatelle_market_items');
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) return parsed.filter(item => item && typeof item === 'object');
     }
   } catch (e) {}
   return [];
 }
 
-function saveMarketItems() {
-  try {
-    localStorage.setItem('dhatelle_market_items', JSON.stringify(marketItems));
-  } catch (e) {}
+let marketItems = [];
+let marketRevision = -1;
+let marketLoaded = false;
+let marketRefreshing = false;
+let marketPublishing = false;
+const marketClient = new MarketClient({
+  baseUrl: document.querySelector('meta[name="market-api-base"]')?.content || '',
+  launchParams: window.location.search
+});
+
+function applyMarketSnapshot(snapshot) {
+  if (snapshot.revision < marketRevision) return;
+  marketItems = snapshot.items;
+  marketRevision = snapshot.revision;
+  marketLoaded = true;
+  renderMarketList();
+  renderStorefrontItems();
 }
 
-let marketItems = loadMarketItems();
+function legacyMarketLots() {
+  if (currentUserId <= 0) return [];
+  return loadLegacyMarketItems().filter(item => {
+    if (item.sellerId !== undefined && item.sellerId !== null) {
+      return Number(item.sellerId) === currentUserId;
+    }
+    const contactId = String(item.sellerContact || '').trim().match(/^@?(?:id)?(\d+)$/i);
+    if (contactId) return Number(contactId[1]) === currentUserId;
+    return item.seller === currentUserName;
+  });
+}
+
+function updateLegacyMarketButton() {
+  const button = document.getElementById('import-legacy-lots-btn');
+  if (button) button.classList.toggle('hidden', legacyMarketLots().length === 0);
+}
+
+async function importLegacyMarketLots() {
+  if (marketPublishing) return;
+  const legacy = legacyMarketLots();
+  if (!legacy.length || !confirm('Перенести ваши сохранённые лоты в общий рынок?')) return;
+  marketPublishing = true;
+  try {
+    // Stable IDs let an interrupted import resume without publishing duplicates.
+    for (let offset = 0; offset < legacy.length; offset += 20) {
+      const batch = legacy.slice(offset, offset + 20);
+      const lots = batch.map(item => ({
+        title: String(item.title || ''), category: item.category || 'misc',
+        priceCores: String(item.priceCores || ''), priceRnd: String(item.priceRnd || '')
+      }));
+      const digest = await crypto.subtle.digest('SHA-256',
+        new TextEncoder().encode(JSON.stringify(['legacy-market', currentUserId, batch])));
+      const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const requestId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+      applyMarketSnapshot(await marketClient.publish(String(batch[0].seller || currentUserName), lots, requestId));
+    }
+    const remaining = loadLegacyMarketItems().filter(item => !legacy.some(old => JSON.stringify(old) === JSON.stringify(item)));
+    localStorage.setItem('dhatelle_market_items', JSON.stringify(remaining));
+    updateLegacyMarketButton();
+    showToast('Ваши сохранённые лоты перенесены в общий рынок.', '✅');
+  } catch (error) {
+    showToast(error.message, '⚠️');
+  } finally {
+    marketPublishing = false;
+  }
+}
+
+async function refreshMarket() {
+  if (marketRefreshing) return;
+  marketRefreshing = true;
+  const status = document.getElementById('market-status');
+  try {
+    applyMarketSnapshot(await marketClient.list());
+    if (status) status.textContent = '';
+  } catch (error) {
+    if (status) status.textContent = error.message + (marketLoaded ? ' Показаны последние загруженные лоты.' : '');
+  } finally {
+    marketRefreshing = false;
+  }
+}
+
+function handleMarketAction(event) {
+  const button = event.target.closest('button[data-market-action]');
+  if (!button) return;
+  const item = marketItems.find(lot => lot.id === Number(button.dataset.lotId));
+  if (!item) return;
+  if (button.dataset.marketAction === 'remove') removeMarketItem(item.id);
+  if (button.dataset.marketAction === 'store') openStorefront(item.seller, item.sellerContact, item.guild, item.sellerId);
+  if (button.dataset.marketAction === 'contact') contactSeller(item.title, item.seller, item.sellerContact);
+}
 
 let activeCategoryFilter = 'all';
-let currentStoreSeller = null; // null = общий рынок, string = фильтр лавки конкретного продавца
+let currentStoreSeller = null; // VK ID продавца открытой лавки
 
 const categoryLabels = {
   'weapon': '⚔️ Оружие',
@@ -362,7 +449,7 @@ function renderMarketList() {
   if (filtered.length === 0) {
     container.innerHTML = `
       <div style="text-align: center; padding: 36px 10px; color: var(--text-dim); font-size: 11px; line-height: 1.6;">
-        📦 На рынке пока нет активных лотов.<br>
+        ${marketLoaded ? '📦 Лоты по вашему запросу отсутствуют.' : 'Загрузка общего рынка…'}<br>
         Нажмите <b style="color: var(--crimson-primary)">«+ Выставить предметы на рынок»</b>, чтобы предложить снаряжение!
       </div>
     `;
@@ -393,20 +480,17 @@ function renderItemCard(item, isInsideStorefront = false) {
   // Кнопка перехода в витрину лавки: ТОЛЬКО для продавцов с активной лавкой!
   const storeActionBtn = (isInsideStorefront || !hasSub)
     ? ''
-    : `<button class="pixel-btn sm-btn store-btn" onclick="openStorefront('${escapeHtml(item.seller)}', '${escapeHtml(item.sellerContact || '')}', '${escapeHtml(item.guild || '')}')">🏪 В лавку</button>`;
+    : `<button class="pixel-btn sm-btn store-btn" data-market-action="store" data-lot-id="${item.id}">🏪 В лавку</button>`;
 
   // Бейдж лавки (VIP)
   const vipBadge = hasSub
     ? `<span class="pixel-badge vip-store-badge">🔥 В ЛАВКЕ</span>`
     : '';
 
-  const isOwner = (item.seller === currentUserName || 
-                   item.sellerContact === `@${currentUserName}` || 
-                   item.sellerContact === `@id${currentUserId}` || 
-                   (currentUserId === 208825850 && item.seller === 'geek_mann'));
+  const isOwner = item.sellerId === currentUserId;
 
   const deleteBtn = isOwner
-    ? `<button class="pixel-btn sm-btn reject-btn" onclick="removeMarketItem(${item.id})">✕ Снять</button>`
+    ? `<button class="pixel-btn sm-btn reject-btn" data-market-action="remove" data-lot-id="${item.id}">✕ Снять</button>`
     : '';
 
   return `
@@ -434,7 +518,7 @@ function renderItemCard(item, isInsideStorefront = false) {
           <div class="lot-actions">
             ${storeActionBtn}
             ${deleteBtn}
-            <button class="pixel-btn sm-btn primary-btn" onclick="contactSeller('${escapeHtml(item.title)}', '${escapeHtml(item.seller)}', '${escapeHtml(item.sellerContact || '')}')">
+            <button class="pixel-btn sm-btn primary-btn" data-market-action="contact" data-lot-id="${item.id}">
               Купить
             </button>
           </div>
@@ -444,13 +528,19 @@ function renderItemCard(item, isInsideStorefront = false) {
   `;
 }
 
-function removeMarketItem(itemId) {
+async function removeMarketItem(itemId) {
   playRetroSound('click');
-  marketItems = marketItems.filter(item => item.id !== itemId);
-  saveMarketItems();
-  renderMarketList();
-  if (currentStoreSeller) {
-    const sellerItems = marketItems.filter(item => item.seller.toLowerCase() === currentStoreSeller.toLowerCase());
+  try {
+    applyMarketSnapshot(await marketClient.remove(itemId));
+    showToast('Предмет снят с продажи.', '🗑️');
+  } catch (error) {
+    showToast(error.message, '⚠️');
+  }
+}
+
+function renderStorefrontItems() {
+  if (currentStoreSeller !== null) {
+    const sellerItems = marketItems.filter(item => item.sellerId === currentStoreSeller);
     const countElem = document.getElementById('store-items-count');
     if (countElem) countElem.textContent = sellerItems.length;
     const storeList = document.getElementById('storefront-list');
@@ -462,7 +552,6 @@ function removeMarketItem(itemId) {
       }
     }
   }
-  showToast('Предмет снят с продажи.', '🗑️');
 }
 
 function setCategoryFilter(category) {
@@ -502,9 +591,9 @@ function contactSeller(itemTitle, seller, contact) {
 // STOREFRONTS (ПЕРСОНАЛЬНЫЕ ТОРГОВЫЕ ЛАВКИ)
 // ============================================================
 
-function openStorefront(sellerName, sellerContact, sellerGuild) {
+function openStorefront(sellerName, sellerContact, sellerGuild, sellerId) {
   playRetroSound('tab');
-  currentStoreSeller = sellerName;
+  currentStoreSeller = Number(sellerId);
 
   const mainView = document.getElementById('market-main-view');
   const storeView = document.getElementById('market-storefront-view');
@@ -515,24 +604,8 @@ function openStorefront(sellerName, sellerContact, sellerGuild) {
 
   if (nameElem) nameElem.textContent = `Лавка игрока ${sellerName}`;
   if (contactElem) contactElem.textContent = sellerContact || sellerName;
-  if (guildElem) guildElem.textContent = sellerGuild ? `Гильдия: ${sellerGuild}` : 'Гильдия: Dha’t’elle';
-
-  const sellerItems = marketItems.filter(item => item.seller.toLowerCase() === sellerName.toLowerCase());
-  const countElem = document.getElementById('store-items-count');
-  if (countElem) countElem.textContent = sellerItems.length;
-
-  const storeList = document.getElementById('storefront-list');
-  if (storeList) {
-    if (sellerItems.length === 0) {
-      storeList.innerHTML = `
-        <div style="text-align: center; padding: 30px; color: var(--text-dim); font-size: 11px;">
-          В этой лавке пока нет активных товаров.
-        </div>
-      `;
-    } else {
-      storeList.innerHTML = sellerItems.map(item => renderItemCard(item, true)).join('');
-    }
-  }
+  if (guildElem) guildElem.textContent = sellerGuild ? `Гильдия: ${sellerGuild}` : 'Гильдия не указана';
+  renderStorefrontItems();
 
   mainView?.classList.add('hidden');
   storeView?.classList.remove('hidden');
@@ -556,12 +629,11 @@ function openMyStorefront() {
     openRentStoreModal();
     return;
   }
-  openStorefront(currentNick, `@id${currentUserId}`, 'Dha’t’elle');
+  openStorefront(currentNick, `@id${currentUserId}`, '', currentUserId);
 }
 
 function updateMyLotsCount() {
-  const currentNick = (document.getElementById('player-nick')?.textContent || currentUserName).toLowerCase();
-  const count = marketItems.filter(i => (i.seller || '').toLowerCase() === currentNick).length;
+  const count = marketItems.filter(i => i.sellerId === currentUserId).length;
   const countElem = document.getElementById('my-lots-count');
   if (countElem) countElem.textContent = count;
   updateMarketStoreActionButton();
@@ -572,8 +644,7 @@ function updateMarketStoreActionButton() {
   if (!container) return;
 
   const isSubscribed = isCurrentUserSubscribed();
-  const currentNick = (document.getElementById('player-nick')?.textContent || currentUserName).toLowerCase();
-  const count = marketItems.filter(i => (i.seller || '').toLowerCase() === currentNick).length;
+  const count = marketItems.filter(i => i.sellerId === currentUserId).length;
 
   if (isSubscribed) {
     container.innerHTML = `
@@ -597,6 +668,7 @@ function updateMarketStoreActionButton() {
 let lotBuilderRows = [];
 
 function openCreateLotModal() {
+  if (marketPublishing) return;
   playRetroSound('click');
   const container = document.getElementById('lots-builder-list');
   if (container) {
@@ -608,11 +680,13 @@ function openCreateLotModal() {
 }
 
 function closeCreateLotModal() {
+  if (marketPublishing) return;
   playRetroSound('click');
   document.getElementById('lot-modal')?.classList.add('hidden');
 }
 
 function addLotRow() {
+  if (marketPublishing) return;
   playRetroSound('click');
   const container = document.getElementById('lots-builder-list');
   if (!container) return;
@@ -665,6 +739,7 @@ function addLotRow() {
 }
 
 function removeLotRow(rowId) {
+  if (marketPublishing) return;
   playRetroSound('click');
   lotBuilderRows = lotBuilderRows.filter(id => id !== rowId);
   const elem = document.getElementById(`row-${rowId}`);
@@ -702,8 +777,8 @@ function refreshLotRowsControls() {
   });
 }
 
-function publishAllLots() {
-  const sellerContact = document.getElementById('seller-global-contact')?.value.trim() || currentUserName;
+async function publishAllLots() {
+  if (marketPublishing) return;
   const rows = document.querySelectorAll('#lots-builder-list .lot-builder-card');
 
   if (rows.length === 0) {
@@ -711,7 +786,7 @@ function publishAllLots() {
     return;
   }
 
-  let addedCount = 0;
+  const lots = [];
 
   rows.forEach(row => {
     const titleInput = row.querySelector('.row-title');
@@ -734,36 +809,44 @@ function publishAllLots() {
     }
 
     const newLot = {
-      id: Date.now() + Math.floor(Math.random() * 10000) + addedCount,
       category: category,
       title: title,
       priceCores: cores,
-      priceRnd: rnd,
-      seller: currentUserName,
-      sellerContact: sellerContact.startsWith('@') ? sellerContact : `@${sellerContact}`,
-      guild: 'Dha’t’elle',
-      date: 'Только что'
+      priceRnd: rnd
     };
 
-    marketItems.unshift(newLot);
-    addedCount++;
+    lots.push(newLot);
   });
 
-  if (addedCount === 0) {
+  if (lots.length === 0) {
     showToast('Заполните название предметов!', '⚠️');
     return;
   }
 
-  saveMarketItems();
-  playRetroSound('success');
-  renderMarketList();
-
-  const container = document.getElementById('lots-builder-list');
-  if (container) container.innerHTML = '';
-  lotBuilderRows = [];
-  closeCreateLotModal();
-
-  showToast(`Опубликовано предметов: ${addedCount}!`, '✨');
+  marketPublishing = true;
+  const button = document.getElementById('publish-lots-btn');
+  if (button) button.disabled = true;
+  document.querySelectorAll('#lot-modal input, #lot-modal select, #lot-modal button').forEach(control => {
+    control.disabled = true;
+  });
+  try {
+    applyMarketSnapshot(await marketClient.publish(currentUserName, lots));
+    const container = document.getElementById('lots-builder-list');
+    if (container) container.innerHTML = '';
+    lotBuilderRows = [];
+    marketPublishing = false;
+    closeCreateLotModal();
+    playRetroSound('success');
+    showToast(`Опубликовано предметов: ${lots.length}!`, '✨');
+  } catch (error) {
+    showToast(error.message, '⚠️');
+  } finally {
+    marketPublishing = false;
+    if (button) button.disabled = false;
+    document.querySelectorAll('#lot-modal input, #lot-modal select, #lot-modal button').forEach(control => {
+      control.disabled = false;
+    });
+  }
 }
 
 // ============================================================
@@ -1196,7 +1279,7 @@ function handleBackupFile(event) {
       const data = JSON.parse(e.target.result);
       if (Array.isArray(data.marketItems)) {
         localStorage.setItem('dhatelle_market_items', JSON.stringify(data.marketItems));
-        marketItems = data.marketItems;
+        updateLegacyMarketButton();
       }
       if (Array.isArray(data.subscriptions)) {
         saveSubscriptions(data.subscriptions);
@@ -1211,7 +1294,7 @@ function handleBackupFile(event) {
       renderAdminPanel();
       renderMarketList();
       updateMarketStoreActionButton();
-      showToast('База успешно восстановлена из бэкапа!', '✅');
+      showToast('Настройки восстановлены. Сохранённые лоты доступны для переноса на рынок.', '✅');
     } catch (err) {
       showToast('Ошибка чтения файла бэкапа (неверный JSON)', '⚠️');
     }
@@ -1231,14 +1314,15 @@ function clearPendingProposals() {
   }
 }
 
-function clearMarketData() {
+async function clearMarketData() {
   playRetroSound('click');
   if (confirm('Вы уверены, что хотите удалить ВСЕ лоты с рынка?')) {
-    marketItems = [];
-    saveMarketItems();
-    renderMarketList();
-    updateMarketStoreActionButton();
-    showToast('Все лоты с рынка удалены.', '🗑️');
+    try {
+      applyMarketSnapshot(await marketClient.clear());
+      showToast('Все лоты с рынка удалены.', '🗑️');
+    } catch (error) {
+      showToast(error.message, '⚠️');
+    }
   }
 }
 
@@ -1471,6 +1555,10 @@ function applyUserIdentity(userId, userName) {
 
   checkOfficerAccess();
   checkAdminAccess();
+  renderMarketList();
+  updateLegacyMarketButton();
+  const contact = document.getElementById('seller-global-contact');
+  if (contact) contact.value = `@id${userId}`;
   updateMarketStoreActionButton();
 }
 
@@ -1612,6 +1700,13 @@ document.addEventListener('DOMContentLoaded', () => {
   syncRemoteSubscriptions();
   syncRemoteAdminConfig();
   updateMarketStoreActionButton();
+  document.getElementById('market-list')?.addEventListener('click', handleMarketAction);
+  document.getElementById('storefront-list')?.addEventListener('click', handleMarketAction);
+  refreshMarket();
+  setInterval(() => {
+    if (!document.hidden) refreshMarket();
+  }, 30000);
+  window.addEventListener('focus', refreshMarket);
 });
 
 async function syncRemoteSubscriptions() {

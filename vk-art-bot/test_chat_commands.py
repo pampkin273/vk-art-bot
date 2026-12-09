@@ -117,6 +117,23 @@ class TestChatCommands(unittest.IsolatedAsyncioTestCase):
         await bot.order_handler(result)
         self.forward_result.assert_awaited_once_with(result)
 
+    async def test_conversation_starting_with_command_word_does_not_use_limit(self):
+        conversation = self.message("Команды сегодня работают хорошо")
+        for _ in range(6):
+            await bot.handle_clan_chat(conversation)
+        self.assertFalse(bot.chat_command_limiter.buckets)
+        command = self.message("/команды")
+        await bot.handle_clan_chat(command)
+        self.assertIn("Список команд", command.answer.await_args.args[0])
+
+    async def test_artist_result_caption_starting_with_orders_bypasses_limit(self):
+        command = self.message("/заказы", peer=bot.ARTIST_CHAT_ID)
+        await bot.order_handler(command)
+        await bot.order_handler(command)
+        result = self.message("Заказы готовы", peer=bot.ARTIST_CHAT_ID)
+        await bot.order_handler(result)
+        self.forward_result.assert_awaited_once_with(result)
+
 
 if __name__ == "__main__":
     unittest.main()

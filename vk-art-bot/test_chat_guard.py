@@ -1,6 +1,6 @@
 import unittest
 
-from chat_guard import CommandLimiter, addressed_text, command_token
+from chat_guard import CommandLimiter, addressed_text, command_token, matches_command
 
 
 class TestChatGuard(unittest.TestCase):
@@ -19,6 +19,23 @@ class TestChatGuard(unittest.TestCase):
         self.assertNotEqual(command_token("/созывать"), "/созыв")
         self.assertNotEqual(command_token("+хочух"), "+хочу")
         self.assertEqual(command_token("#закреп:\nТорий"), "#закреп")
+
+    def test_commands_with_and_without_arguments_are_distinguished(self):
+        commands = {"команды", "/команды", "заказы", "+хочу", "попрошайки"}
+        self.assertTrue(matches_command(" /КОМАНДЫ ", commands))
+        self.assertFalse(matches_command("Команды сегодня работают", commands))
+        self.assertFalse(matches_command("Заказы готовы", commands))
+        self.assertTrue(matches_command("+хочу Меч Героя", commands, {"+хочу"}))
+        self.assertTrue(matches_command("📋 Попрошайки", commands))
+        self.assertFalse(matches_command("+хочух Меч Героя", commands, {"+хочу"}))
+
+    def test_officer_changes_require_signed_argument(self):
+        commands = {"/офицер", "офицер"}
+        for argument in ("+42", "-42"):
+            self.assertTrue(matches_command("/офицер " + argument, commands,
+                                            signed_argument_commands=commands))
+        self.assertFalse(matches_command("Офицер сегодня в отпуске", commands,
+                                         signed_argument_commands=commands))
 
     def test_limits_are_per_user_and_chat_and_recover(self):
         now = [100.0]

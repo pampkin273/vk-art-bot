@@ -20,7 +20,7 @@ from vkbottle import Bot, Keyboard, Text, GroupEventType, Callback, EMPTY_KEYBOA
 from vkbottle.bot import Message, MessageEvent
 from vkbottle import KeyboardButtonColor
 
-from chat_guard import CommandLimiter, addressed_text, command_token
+from chat_guard import CommandLimiter, addressed_text, command_token, matches_command
 
 
 # ============================================================
@@ -63,6 +63,11 @@ CLAN_COMMANDS = {
     "/состав", "состав", "/клан", "клан", "/ресурсы", "ресурсы", "/руда", "руда",
     "#закреп", "закреп", "/созыв", "созыв",
 }
+CLAN_ARGUMENT_COMMANDS = {
+    "+хочу", "-нехочу", "/попрошайки", "попрошайки", "-попрошайка",
+    "#закреп", "закреп", "/созыв", "созыв",
+}
+OFFICER_ARGUMENT_COMMANDS = {"/офицер", "офицер", "/офицеры", "офицеры"}
 
 
 order_records = {}
@@ -125,8 +130,10 @@ def is_artist_orders_command(text: str) -> bool:
     return normalize(chat_command_text(text)) in {"заказы", "/заказы"}
 
 
-async def allow_chat_command(message: Message, text: str, commands) -> bool:
-    if command_token(text) not in commands:
+async def allow_chat_command(
+    message: Message, text: str, commands, *, argument_commands=(), signed_argument_commands=()
+) -> bool:
+    if not matches_command(text, commands, argument_commands, signed_argument_commands):
         return True
     allowed, notify = chat_command_limiter.check(message.peer_id, message.from_id)
     if notify:
@@ -758,7 +765,10 @@ async def handle_clan_chat(message: Message) -> None:
     if text is None:
         return
     clean_text_no_mention = normalize(text)
-    if not await allow_chat_command(message, text, CLAN_COMMANDS):
+    if not await allow_chat_command(
+        message, text, CLAN_COMMANDS, argument_commands=CLAN_ARGUMENT_COMMANDS,
+        signed_argument_commands=OFFICER_ARGUMENT_COMMANDS,
+    ):
         return
 
     # 1. Проверка команд попрошаек
@@ -1748,7 +1758,10 @@ async def order_handler(message: Message):
             message_text = chat_command_text(message.text)
             if message_text is None:
                 return
-            if not await allow_chat_command(message, message_text, {"заказы", "/заказы", "удалить", "/удалить"}):
+            if not await allow_chat_command(
+                message, message_text, {"заказы", "/заказы", "удалить", "/удалить"},
+                argument_commands={"удалить", "/удалить"},
+            ):
                 return
             clean_artist_text = normalize(message_text)
             if re.match(r"^/?удалить(?:\s|$)", clean_artist_text):

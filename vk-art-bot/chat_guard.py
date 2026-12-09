@@ -29,6 +29,21 @@ def command_token(text):
     return token.rstrip(":") if token in {"#закреп:", "закреп:"} else token
 
 
+def matches_command(text, commands, argument_commands=(), signed_argument_commands=()):
+    cleaned = (text or "").strip().lstrip("📋 \t\r\n").lower().replace("ё", "е")
+    if cleaned in commands:
+        return True
+    token = command_token(cleaned)
+    if token not in commands:
+        return False
+    if token in argument_commands:
+        return True
+    if token in signed_argument_commands:
+        parts = cleaned.split(maxsplit=1)
+        return len(parts) == 2 and parts[1].startswith(("+", "-"))
+    return False
+
+
 class CommandLimiter:
     def __init__(self, limit=6, period=10.0, max_keys=4096, clock=time.monotonic):
         if limit < 1 or period <= 0 or max_keys < 1:

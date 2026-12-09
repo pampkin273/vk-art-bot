@@ -2337,9 +2337,26 @@ async def forward_artist_result(message: Message):
     if result_text:
         customer_message += f"\n\n{result_text}"
 
-    # Повтор после таймаута или перезапуска должен использовать тот же random_id VK.
+    # Повтор после таймаута или перезапуска должен отправлять тот же запрос VK.
     random_id = order.get("result_random_id")
-    if random_id is None:
+    delivery = order.get("result_delivery")
+    if delivery is None:
+        delivery = {
+            "message": customer_message,
+            "attachment": ",".join(result_attachments) or None,
+        }
+        order["result_delivery"] = delivery
+        generated_random_id = random_id is None
+        if generated_random_id:
+            random_id = get_random_id()
+            order["result_random_id"] = random_id
+        if not save_order_records():
+            del order["result_delivery"]
+            if generated_random_id:
+                del order["result_random_id"]
+            await message.answer("Не удалось сохранить данные доставки. Попробуйте ещё раз.")
+            return
+    elif random_id is None:
         random_id = get_random_id()
         order["result_random_id"] = random_id
         if not save_order_records():
@@ -2352,8 +2369,8 @@ async def forward_artist_result(message: Message):
         await bot.api.messages.send(
             peer_id=order["customer_id"],
             random_id=random_id,
-            message=customer_message,
-            attachment=",".join(result_attachments) or None,
+            message=delivery["message"],
+            attachment=delivery["attachment"],
         )
     except Exception as error:
         print(

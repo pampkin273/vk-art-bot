@@ -132,6 +132,31 @@ class TestArtDelivery(unittest.IsolatedAsyncioTestCase):
         self.messages.send.assert_awaited_once()
         self.assertTrue(bot.load_order_records()[ORDER_ID]["result_sent"])
 
+    async def test_retry_after_timeout_preserves_original_photo_and_text(self):
+        reply = self.photo_reply()
+        reply.text = "Готовый арт"
+        self.messages.send.side_effect = TimeoutError("VK response lost")
+        await bot.forward_artist_result(reply)
+        original_request = self.messages.send.await_args.kwargs.copy()
+
+        changed_reply = self.photo_reply()
+        changed_reply.text = "Другое сообщение"
+        changed_reply.get_photo_attachments = lambda: [SimpleNamespace(owner_id=ARTIST_ID, id=999)]
+        self.messages.send.side_effect = None
+        with patch.object(bot, "order_records", bot.load_order_records()):
+            await bot.forward_artist_result(changed_reply)
+
+        self.assertEqual(self.messages.send.await_args.kwargs, original_request)
+        self.assertTrue(bot.load_order_records()[ORDER_ID]["result_sent"])
+
+    async def test_wrong_artist_cannot_send_completed_order(self):
+        self.orders[ORDER_ID]["status"] = "completed"
+        reply = self.photo_reply()
+        reply.from_id = ARTIST_ID + 1
+        await bot.forward_artist_result(reply)
+        self.messages.send.assert_not_awaited()
+        self.assertFalse(self.orders[ORDER_ID]["result_sent"])
+
     async def test_unrecorded_delivery_is_safe_to_retry(self):
         reply = self.photo_reply()
         with patch.object(bot, "save_order_records", return_value=False):

@@ -20,6 +20,8 @@ from vkbottle import Bot, Keyboard, Text, GroupEventType, Callback, EMPTY_KEYBOA
 from vkbottle.bot import Message, MessageEvent
 from vkbottle import KeyboardButtonColor
 
+from chat_guard import CommandLimiter, addressed_text, command_token
+
 
 # ============================================================
 # НАСТРОЙКИ
@@ -51,6 +53,16 @@ RB_TARGET_USER_IDS = [706284129, 629691481, 32162922, 342456805]
 bot = Bot(TOKEN)
 if os.getenv("VK_GROUP_ID"):
     bot.polling.group_id = int(os.environ["VK_GROUP_ID"])
+
+chat_command_limiter = CommandLimiter()
+CLAN_COMMANDS = {
+    "+хочу", "-нехочу", "/попрошайки", "попрошайки", "-попрошайка",
+    "/команды", "команды", "/помощь", "помощь", "/help", "help", "/меню", "меню",
+    "/кланчат", "кланчат", "/сетчат", "/запроспрофилей", "запроспрофилей",
+    "/сборпрофилей", "/статусы", "/офицеры", "офицеры", "/офицер", "офицер",
+    "/состав", "состав", "/клан", "клан", "/ресурсы", "ресурсы", "/руда", "руда",
+    "#закреп", "закреп", "/созыв", "созыв",
+}
 
 
 order_records = {}
@@ -103,14 +115,23 @@ def normalize(text: Optional[str]) -> str:
     return text.strip().lower().replace("ё", "е")
 
 
+def chat_command_text(text: str) -> Optional[str]:
+    polling = getattr(bot, "polling", None)
+    group_id = getattr(polling, "group_id", None) or int(os.getenv("VK_GROUP_ID") or 0)
+    return addressed_text(text, group_id)
+
+
 def is_artist_orders_command(text: str) -> bool:
-    normalized = normalize(text)
-    normalized = re.sub(
-        r"^(?:@?club\d+|\[club\d+\|[^\]]+\])\s+",
-        "",
-        normalized,
-    )
-    return normalized in {"заказы", "/заказы"}
+    return normalize(chat_command_text(text)) in {"заказы", "/заказы"}
+
+
+async def allow_chat_command(message: Message, text: str, commands) -> bool:
+    if command_token(text) not in commands:
+        return True
+    allowed, notify = chat_command_limiter.check(message.peer_id, message.from_id)
+    if notify:
+        await message.answer("Слишком много команд. Подождите 10 секунд и попробуйте снова.")
+    return allowed
 
 
 def load_order_records() -> dict:
@@ -609,16 +630,7 @@ async def answer_wishes(message: Message, text: str) -> None:
 
 
 async def handle_guild_wish(message: Message) -> None:
-    text = (message.text or "").strip()
-    if not text:
-        return
-
-    text = re.sub(
-        r"^(?:@?club\d+|\[club\d+\|[^\]]+\])\s+",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    ).strip()
+    text = chat_command_text(message.text)
     if not text:
         return
 
@@ -742,16 +754,15 @@ async def handle_clan_chat(message: Message) -> None:
     10. Лог гильд-босса — сохранение списка не отбивших без спам-тега.
     11. Лог спота ценных ресурсов — тег онлайн офицеров для повышения рядовых.
     """
-    text = (message.text or "").strip()
-    clean_text = normalize(text)
-    clean_text_no_mention = re.sub(
-        r"^(?:@?club\d+|\[club\d+\|[^\]]+\])\s*",
-        "",
-        clean_text,
-    ).strip()
+    text = chat_command_text(message.text)
+    if text is None:
+        return
+    clean_text_no_mention = normalize(text)
+    if not await allow_chat_command(message, text, CLAN_COMMANDS):
+        return
 
     # 1. Проверка команд попрошаек
-    if any(clean_text_no_mention.startswith(cmd) for cmd in ("+хочу", "-нехочу", "/попрошайки", "попрошайки", "-попрошайка", "📋 попрошайки")):
+    if command_token(text) in {"+хочу", "-нехочу", "/попрошайки", "попрошайки", "-попрошайка"}:
         await handle_guild_wish(message)
         return
 
@@ -795,11 +806,6 @@ async def handle_clan_chat(message: Message) -> None:
             save_clan_settings()
             await send_initial_status_call(message.peer_id)
         return
-
-    # Авто-привязка ID чата, если он ещё не задан в настройках
-    if clan_settings.get("clan_chat_id") is None:
-        clan_settings["clan_chat_id"] = message.peer_id
-        save_clan_settings()
 
     # 3. Принудительный запрос вызова профилей ко всем участникам
     if clean_text_no_mention in {"/запроспрофилей", "запроспрофилей", "/сборпрофилей", "/статусы"}:
@@ -899,9 +905,12 @@ async def handle_clan_chat(message: Message) -> None:
         return
 
     # Обработка кланового закрепа (#закреп)
-    if clean_text_no_mention.startswith(("#закреп", "закреп")):
+    if command_token(text) in {"#закреп", "закреп"}:
         new_ore = parse_zakrep_ore(clean_text_no_mention)
         if new_ore:
+            if message.from_id not in get_officer_ids():
+                await message.answer("Менять ресурс клана могут только офицеры.")
+                return
             clan_settings["required_ore"] = new_ore
             clan_settings["monitored_resources"] = [new_ore]
             save_clan_settings()
@@ -921,7 +930,7 @@ async def handle_clan_chat(message: Message) -> None:
             return
 
     # 7. Команда /созыв (только для офицеров)
-    if clean_text_no_mention.startswith(("/созыв", "созыв")):
+    if command_token(text) in {"/созыв", "созыв"}:
         if message.from_id not in get_officer_ids():
             await message.answer("⚠️ Команда /созыв доступна только офицерскому составу.")
             return
@@ -951,8 +960,7 @@ async def handle_clan_chat(message: Message) -> None:
 
         save_clan_settings()
 
-        raw_without_bot = re.sub(r"^(?:@?club\d+|\[club\d+\|[^\]]+\])\s*", "", text).strip()
-        call_parts = raw_without_bot.split(maxsplit=1)
+        call_parts = text.split(maxsplit=1)
         custom_header = call_parts[1].strip() if len(call_parts) > 1 else "Бойцы, ещё не отбившие гильд-босса, срочно зайдите в игру!"
         lines = "\n".join(f"• {t}" for t in tags)
         notice = ""
@@ -982,7 +990,7 @@ async def handle_clan_chat(message: Message) -> None:
     for sender_id, msg_text, msg_date in candidate_messages:
         # Проверка кланового закрепа (#закреп) в тексте или пересылке
         zakrep_ore = parse_zakrep_ore(msg_text)
-        if zakrep_ore:
+        if zakrep_ore and message.from_id in get_officer_ids():
             clan_settings["required_ore"] = zakrep_ore
             clan_settings["monitored_resources"] = [zakrep_ore]
             save_clan_settings()
@@ -1543,8 +1551,9 @@ def get_open_orders() -> list[tuple[str, dict]]:
 
 
 async def delete_artist_orders(message: Message) -> None:
-    command_text = (message.text or "").strip()
-    clean_cmd = re.sub(r"^(?:@?club\d+|\[club\d+\|[^\]]+\])\s*", "", command_text).strip()
+    clean_cmd = chat_command_text(message.text)
+    if clean_cmd is None:
+        return
     arguments = clean_cmd.split(maxsplit=1)
     try:
         is_admin = await message.user_is_admin(message.from_id)
@@ -1736,12 +1745,12 @@ async def order_handler(message: Message):
 
     if message.peer_id != message.from_id:
         if message.peer_id == ARTIST_CHAT_ID:
-            message_text = (message.text or "").strip()
-            clean_artist_text = re.sub(
-                r"^(?:@?club\d+|\[club\d+\|[^\]]+\])\s*",
-                "",
-                normalize(message_text),
-            ).strip()
+            message_text = chat_command_text(message.text)
+            if message_text is None:
+                return
+            if not await allow_chat_command(message, message_text, {"заказы", "/заказы", "удалить", "/удалить"}):
+                return
+            clean_artist_text = normalize(message_text)
             if re.match(r"^/?удалить(?:\s|$)", clean_artist_text):
                 await delete_artist_orders(message)
             elif is_artist_orders_command(message_text):
@@ -2455,12 +2464,13 @@ if __name__ == "__main__":
     print("🎨 Бот для заказов на арты запущен!")
 
     from bot_runtime import failure_details, run_bot
+    from state_backups import backup_worker
 
     try:
         asyncio.run(run_bot(
             bot,
             on_ready=(publish_artist_orders_button,),
-            workers=(initial_chat_setup, scheduled_reminders_worker),
+            workers=(initial_chat_setup, scheduled_reminders_worker, lambda: backup_worker(DATA_DIR)),
         ))
     except KeyboardInterrupt:
         pass

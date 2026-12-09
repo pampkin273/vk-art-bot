@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+amvera-upload/
+vk-art-bot/data/
+vk-art-bot/backups/
+vk-art-bot/orders.json
+vk-art-bot/wishes.json
+vk-art-bot/customer_profiles.json
+vk-art-bot/clan_members.json
+vk-art-bot/clan_settings.json
+vk-art-bot/miniapp/store_subscriptions.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

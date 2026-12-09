@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parent
 
 
 def configured_app():
-    data_dir = Path(os.environ.setdefault("DATA_DIR", str(ROOT / "data"))).resolve()
+    data_dir = Path(os.environ.get("DATA_DIR") or ROOT / "data").resolve()
+    # The bot starts with a different cwd; both processes must inherit the same path.
+    os.environ["DATA_DIR"] = str(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     secret = os.environ.get("VK_APP_SECRET", "")
     token = os.environ.get("VK_TOKEN", "")

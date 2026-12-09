@@ -80,6 +80,40 @@ bot.sync_subscriptions_to_miniapp()
             with self.assertRaisesRegex(RuntimeError, "7"):
                 await run_services.run()
 
+    async def test_relative_data_dir_is_shared_with_child_in_another_directory(self):
+        launcher = self.data / "launcher"
+        child = self.data / "child"
+        launcher.mkdir()
+        child.mkdir()
+        previous = Path.cwd()
+        root = Path(run_services.__file__).parent.resolve()
+        try:
+            os.chdir(launcher)
+            with patch.dict(os.environ, {"DATA_DIR": "state", "MARKET_DB": ""}):
+                # Unset the database override so it follows the configured data directory.
+                del os.environ["MARKET_DB"]
+                client, _, _ = await self.client()
+                script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import bot
+bot.clan_settings["store_subscriptions"] = {
+    "42": {"user_id": 42, "nickname": "Test", "expires_at": 4000000000}
+}
+bot.sync_subscriptions_to_miniapp()
+"""
+                subprocess.run(
+                    [sys.executable, "-c", script, str(root)], cwd=child,
+                    env=dict(os.environ, VK_TOKEN="local-test-token"), check=True,
+                )
+                subscriptions = await (await client.get("/store_subscriptions.json")).json()
+                self.assertTrue(any(sub["userId"] == 42 for sub in subscriptions))
+                self.assertTrue((launcher / "state" / "market.sqlite3").exists())
+                self.assertTrue((launcher / "state" / "store_subscriptions.json").exists())
+                self.assertFalse((child / "state").exists())
+        finally:
+            os.chdir(previous)
+
 
 if __name__ == "__main__":
     unittest.main()

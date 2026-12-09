@@ -12,6 +12,7 @@
   
   <!-- VK Mini Apps Bridge SDK -->
   <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
+  <meta name="market-api-base" content="">
 
   <link rel="stylesheet" href="style.css">
 </head>
@@ -239,6 +240,9 @@
             </div>
 
             <!-- Список товаров на рынке -->
+            <div role="status" aria-live="polite" id="market-status"></div>
+            <button type="button" class="pixel-btn sm-btn" onclick="refreshMarket()">Обновить рынок</button>
+            <button type="button" class="pixel-btn sm-btn hidden" id="import-legacy-lots-btn" onclick="importLegacyMarketLots()">Перенести сохранённые лоты</button>
             <div class="market-grid" id="market-list">
               <!-- Заполняется динамически -->
             </div>
@@ -251,7 +255,7 @@
                 <button class="pixel-btn sm-btn back-btn" onclick="closeStorefront()">
                   ← ВСЕ ТОВАРЫ
                 </button>
-                <span class="pixel-badge" id="store-badge">ЛАВКА СОКЛАНА</span>
+                <span class="pixel-badge" id="store-badge">ЛАВКА ПРОДАВЦА</span>
               </div>
 
               <div class="storefront-profile">
@@ -529,7 +533,7 @@
       <div class="modal-body">
         <div class="seller-cfg-bar">
           <label class="pixel-label">ВАШ НИК / КОНТАКТ В VK:</label>
-          <input type="text" id="seller-global-contact" class="pixel-input" value="geek_mann" placeholder="@id или Ник">
+          <input type="text" id="seller-global-contact" class="pixel-input" readonly placeholder="Ваш контакт VK">
         </div>
 
         <!-- Динамический список добавляемых предметов -->
@@ -544,7 +548,7 @@
           </button>
         </div>
 
-        <button class="pixel-btn primary-btn full-btn" onclick="publishAllLots()">
+        <button id="publish-lots-btn" class="pixel-btn primary-btn full-btn" onclick="publishAllLots()">
           ⚡ ОПУБЛИКОВАТЬ ВСЕ ЛОТЫ В ЛАВКЕ
         </button>
       </div>
@@ -643,6 +647,7 @@
     <span id="toast-message">Действие выполнено</span>
   </div>
 
+  <script src="market-client.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

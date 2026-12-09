@@ -4,7 +4,7 @@ class MarketClient {
     this.endpoint = baseUrl.replace(/\/$/, '') + '/api/market';
     this.launchParams = launchParams.replace(/^\?/, '');
     this.userId = Number(new URLSearchParams(this.launchParams).get('vk_user_id')) || 0;
-    this.fetcher = fetcher;
+    this.fetcher = fetcher.bind(globalThis);
     this.storage = storage;
     this.pending = null;
   }

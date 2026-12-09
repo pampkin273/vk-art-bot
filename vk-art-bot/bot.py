@@ -32,7 +32,7 @@ if not TOKEN:
 # peer_id беседы художников.
 # Например:
 # ARTIST_CHAT_ID = 2000000003
-ARTIST_CHAT_ID = 2000000003
+ARTIST_CHAT_ID = int(os.getenv("ARTIST_CHAT_ID", "2000000003"))
 TOR_BOT_GROUP_ID = 227820718
 
 # Высший офицерский состав (ВОС)
@@ -49,15 +49,24 @@ RB_TARGET_USER_IDS = [706284129, 629691481, 32162922, 342456805]
 # ============================================================
 
 bot = Bot(TOKEN)
+if os.getenv("VK_GROUP_ID"):
+    bot.polling.group_id = int(os.environ["VK_GROUP_ID"])
 
 
 order_records = {}
 result_deliveries_in_progress: set[str] = set()
-ORDER_STORE = os.path.join(os.path.dirname(__file__), "orders.json")
-WISH_STORE = os.path.join(os.path.dirname(__file__), "wishes.json")
-PROFILE_STORE = os.path.join(os.path.dirname(__file__), "customer_profiles.json")
-CLAN_MEMBERS_STORE = os.path.join(os.path.dirname(__file__), "clan_members.json")
-CLAN_SETTINGS_STORE = os.path.join(os.path.dirname(__file__), "clan_settings.json")
+DATA_DIR = os.path.abspath(os.getenv("DATA_DIR", os.path.dirname(__file__)))
+os.makedirs(DATA_DIR, exist_ok=True)
+ORDER_STORE = os.path.join(DATA_DIR, "orders.json")
+WISH_STORE = os.path.join(DATA_DIR, "wishes.json")
+PROFILE_STORE = os.path.join(DATA_DIR, "customer_profiles.json")
+CLAN_MEMBERS_STORE = os.path.join(DATA_DIR, "clan_members.json")
+CLAN_SETTINGS_STORE = os.path.join(DATA_DIR, "clan_settings.json")
+SUBSCRIPTIONS_STORE = (
+    os.path.join(DATA_DIR, "store_subscriptions.json")
+    if os.getenv("DATA_DIR")
+    else os.path.join(os.path.dirname(__file__), "miniapp", "store_subscriptions.json")
+)
 
 
 # ============================================================
@@ -461,7 +470,7 @@ def sync_subscriptions_to_miniapp():
                 "amount": data.get("amount"),
                 "currency": data.get("currency")
             })
-    sub_path = os.path.join(os.path.dirname(__file__), "miniapp", "store_subscriptions.json")
+    sub_path = SUBSCRIPTIONS_STORE
     try:
         safe_save_json(sub_path, subs)
     except Exception as e:
@@ -2414,7 +2423,7 @@ async def forward_artist_result(message: Message):
 # ЗАПУСК
 # ============================================================
 
-LOCK_FILE = os.path.join(os.path.dirname(__file__), "bot.lock")
+LOCK_FILE = os.path.join(DATA_DIR, "bot.lock")
 _lock_file_handle = None
 
 
@@ -2445,7 +2454,16 @@ if __name__ == "__main__":
 
     print("🎨 Бот для заказов на арты запущен!")
 
-    bot.on_startup.append(publish_artist_orders_button())
-    bot.startup_tasks.append(initial_chat_setup())
-    bot.startup_tasks.append(scheduled_reminders_worker())
-    bot.run()
+    from bot_runtime import failure_details, run_bot
+
+    try:
+        asyncio.run(run_bot(
+            bot,
+            on_ready=(publish_artist_orders_button,),
+            workers=(initial_chat_setup, scheduled_reminders_worker),
+        ))
+    except KeyboardInterrupt:
+        pass
+    except Exception as error:
+        print(f"[ERROR] Бот остановлен: {failure_details(error)}", flush=True)
+        sys.exit(1)

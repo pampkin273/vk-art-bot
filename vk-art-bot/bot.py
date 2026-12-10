@@ -21,7 +21,9 @@ from vkbottle.bot import Message, MessageEvent
 from vkbottle import KeyboardButtonColor
 
 from chat_guard import CommandLimiter, addressed_text, command_token, matches_command
-from tor_profiles import parse_profile, profile_owner, fresh_profile
+from tor_profiles import parse_profile, profile_owner, fresh_profile, preserve_message_format
+from vkbottle.dispatch.views.bot.message import BotMessageView
+from vkbottle.framework.labeler import BotLabeler
 
 
 # ============================================================
@@ -51,7 +53,15 @@ RB_TARGET_USER_IDS = [706284129, 629691481, 32162922, 342456805]
 # BOT
 # ============================================================
 
-bot = Bot(TOKEN)
+class ProfileMessageView(BotMessageView):
+    @staticmethod
+    async def get_message(event, ctx_api, replace_mention):
+        message = await BotMessageView.get_message(event, ctx_api, replace_mention)
+        preserve_message_format(message, event.get("object", {}).get("message", {}))
+        return message
+
+
+bot = Bot(TOKEN, labeler=BotLabeler(message_view=ProfileMessageView()))
 if os.getenv("VK_GROUP_ID"):
     bot.polling.group_id = int(os.environ["VK_GROUP_ID"])
 
@@ -447,7 +457,7 @@ def get_customer_tor_profile(message: Message, customer_id: int):
     for forwarded in unpack_fwd_messages(message):
         if forwarded.from_id != -TOR_BOT_GROUP_ID:
             continue
-        profile = parse_profile(forwarded.text or "")
+        profile = parse_profile(forwarded.text or "", getattr(forwarded, "format_data", None))
         if profile and profile_owner(profile, forwarded) == customer_id:
             return forwarded
     return None
@@ -1031,7 +1041,7 @@ async def handle_clan_chat(message: Message) -> None:
             return
 
         # A. Только подлинная свежая карточка ToR с определённым владельцем.
-        profile = parse_profile(msg_text) if sender_id == -TOR_BOT_GROUP_ID else None
+        profile = parse_profile(msg_text, getattr(source, "format_data", None)) if sender_id == -TOR_BOT_GROUP_ID else None
         if profile:
             if not fresh_profile(source, time.time()):
                 return

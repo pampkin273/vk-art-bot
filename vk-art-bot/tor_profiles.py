@@ -80,7 +80,7 @@ def parse_profile(text: str, format_data=None):
     link = re.fullmatch(r"\[(?:id|https?://(?:m\.)?vk\.(?:com|ru)/id)(\d+)\|([^\]]+)\]", raw_nick, re.I)
     at_link = re.fullmatch(r"@id(\d+)\s*\(([^)]+)\)", raw_nick, re.I)
     owner_link = link or at_link
-    nickname = owner_link.group(2).strip() if owner_link else nick_line
+    nickname = owner_link.group(2).strip() if owner_link else re.split(r"\s+[•·]\s+", nick_line, maxsplit=1)[0].strip()
     if not nickname or re.match(r"(?:Уровень|Характеристики|Ресурсы)\s*:", nickname, re.I):
         return None
     guild = re.search(r"(?:^|\n)\s*([^\n|]+?)\s*\|\s*Ур(?:овень)?\.?\s*\d+\s*\|\s*([^\n|]+)", text, re.I)

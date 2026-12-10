@@ -79,7 +79,7 @@ node test_miniapp_phase1.js
 node test_miniapp_phase2.js
 ```
 
-Проверены 83 Python-теста и 40 JavaScript-проверок, а также состав и запуск
+Проверены 84 Python-теста и 40 JavaScript-проверок, а также состав и запуск
 пакета Amvera с импортом всех модулей бота.
 
 `test_full_integrated_pipeline.py` использует временное хранилище и поддельный

@@ -11,13 +11,22 @@ with patch.dict(os.environ, {"VK_TOKEN": "test-token"}):
     import bot
 
 from chat_guard import CommandLimiter
-from tor_profiles import parse_profile, profile_owner, fresh_profile
+from tor_profiles import parse_profile, fresh_profile
 
 
 def status(nick="[id42|Северный ветер]", guild="Dha’t’elle", rank="Капитан", heading="📄 Статус"):
     return (f"{heading}\n🔹 {nick}\n🔹 Орк | ⚜️ Берсерк\n"
             f"🔹 Уровень: 24 | ⭐ Опыт: 13.02кк/83.89кк\n"
             f"🏰 {guild} | Ур 10 | {rank}\n\nХарактеристики:\n❤ ХП: 100/100")
+
+
+def rich_card(user=42, effect=""):
+    name = "Северный ветер"
+    text = status(nick=name + effect)
+    offset = len(text[:text.index(name)].encode("utf-16-le")) // 2
+    return text, {"version": "1", "items": [
+        {"type": "url", "offset": offset, "length": len(name), "url": f"https://vk.ru/id{user}"}
+    ]}
 
 
 class TestToRParser(unittest.TestCase):
@@ -29,17 +38,9 @@ class TestToRParser(unittest.TestCase):
                     self.assertEqual(card, {"nickname": "Северный ветер", "user_id": 42, "guild": "Dha’t’elle", "rank": "Капитан"})
 
     def test_plain_nick_is_not_guessed_from_an_unrelated_link(self):
-        card = parse_profile(status(nick="Северный ветер") + "\nГарант: [id900|Офицер]")
+        card = parse_profile(status(nick="Северный ветер") + "\nГарант: [id900|Офицер]\nVK ID: 42")
         self.assertEqual(card["nickname"], "Северный ветер")
         self.assertIsNone(card["user_id"])
-        self.assertIsNone(profile_owner(card, SimpleNamespace()))
-
-    def test_plain_nick_can_use_original_tor_reply_metadata(self):
-        card = parse_profile(status(nick="Северный ветер"))
-        source = SimpleNamespace(reply_message=SimpleNamespace(from_id=42, text="статус"))
-        self.assertEqual(profile_owner(card, source), 42)
-        source.reply_message.text = "это мой профиль"
-        self.assertIsNone(profile_owner(card, source))
 
     def test_unaffiliated_status_and_non_profile_messages(self):
         card = parse_profile("📄 Статус\n🔹 Северный ветер\n🔹 Уровень: 24\n❤ ХП: 100/100")
@@ -69,12 +70,19 @@ class TestToRProfiles(unittest.IsolatedAsyncioTestCase):
         self.members, self.profiles = {}, {}
         self.settings = {"clan_chat_id": 2000000004, "required_ore": "железо"}
         self.api_messages = SimpleNamespace(send=AsyncMock(), edit=AsyncMock(), send_message_event_answer=AsyncMock())
+        self.api_messages.get_conversation_members = AsyncMock(return_value=SimpleNamespace(
+            items=[SimpleNamespace(member_id=42), SimpleNamespace(member_id=43)], count=2,
+        ))
+        self.api_users = SimpleNamespace(get=AsyncMock(
+            side_effect=lambda *, user_ids: [SimpleNamespace(id=uid, deactivated=None) for uid in user_ids],
+        ))
         self.patch = patch.multiple(
             bot, clan_members=self.members, customer_profiles=self.profiles, clan_settings=self.settings,
             CLAN_MEMBERS_STORE=str(self.data / "members.json"), PROFILE_STORE=str(self.data / "profiles.json"),
             ORDER_STORE=str(self.data / "orders.json"), order_records={},
             chat_command_limiter=CommandLimiter(),
-            bot=SimpleNamespace(polling=SimpleNamespace(group_id=123), api=SimpleNamespace(messages=self.api_messages)),
+            bot=SimpleNamespace(polling=SimpleNamespace(group_id=123),
+                                api=SimpleNamespace(messages=self.api_messages, users=self.api_users)),
             get_user_name=AsyncMock(return_value=("Имя", "Художник")),
         )
         self.patch.start()
@@ -117,12 +125,65 @@ class TestToRProfiles(unittest.IsolatedAsyncioTestCase):
         await bot.order_handler(message)
         self.assertEqual(set(self.members), {"42"})
 
+    async def test_clan_forward_from_member_cannot_add_an_absent_owner(self):
+        text, formatting = rich_card(99, " • Потрошитель (~4.5%)")
+        message = self.message(forwards=[self.source(text, format_data=formatting)])
+        await bot.order_handler(message)
+        self.assertFalse(self.members)
+        self.assertFalse(self.profiles)
+        self.assertIn("не состоит", message.answer.await_args.args[0])
+        self.api_messages.get_conversation_members.assert_awaited_once_with(
+            peer_id=message.peer_id, offset=0, count=100,
+        )
+
+    async def test_clan_membership_uses_later_pages_and_excludes_pending_requests(self):
+        self.api_messages.get_conversation_members.side_effect = [
+            SimpleNamespace(items=[SimpleNamespace(member_id=42, is_message_request=True)], count=2),
+            SimpleNamespace(items=[SimpleNamespace(member_id=43)], count=2),
+        ]
+        message = self.message(status(), user=-bot.TOR_BOT_GROUP_ID)
+        await bot.order_handler(message)
+        self.assertFalse(self.members)
+        self.assertIn("не состоит", message.answer.await_args.args[0])
+        self.assertEqual(self.api_messages.get_conversation_members.await_args.kwargs["offset"], 1)
+
+    async def test_unavailable_clan_membership_does_not_update_saved_profiles(self):
+        await bot.order_handler(self.message(status(), user=-bot.TOR_BOT_GROUP_ID))
+        self.api_messages.get_conversation_members.side_effect = PermissionError()
+        message = self.message(status(rank="Майор"), user=-bot.TOR_BOT_GROUP_ID)
+        await bot.order_handler(message)
+        self.assertEqual(self.members["42"]["rank"], "Капитан")
+        self.assertEqual(bot.load_clan_members()["42"]["rank"], "Капитан")
+        self.assertIn("Не удалось проверить участников", message.answer.await_args.args[0])
+
+    async def test_clan_promotion_cannot_add_an_absent_player(self):
+        promotion = self.source("✅ Игрок [id99|Новичок] повышен до ранга «Лейтенант»")
+        message = self.message(forwards=[promotion])
+        await bot.order_handler(message)
+        self.assertFalse(self.members)
+        self.assertIn("не состоит", message.answer.await_args.args[0])
+
     async def test_private_real_forward_registers_current_status(self):
         message = self.message(peer=42, forwards=[self.source()])
         await bot.order_handler(message)
         self.assertEqual(self.profiles["42"]["nickname"], "Северный ветер")
         self.assertIn("Гильдия определена: Dha’t’elle", message.answer.await_args.args[0])
         self.assertEqual(bot.load_customer_profiles(), self.profiles)
+        self.assertFalse(self.members)
+        self.api_messages.get_conversation_members.assert_not_awaited()
+
+    async def test_missing_or_deactivated_vk_account_is_not_saved(self):
+        self.api_users.get.side_effect = [[], [SimpleNamespace(id=42, deactivated="banned")]]
+        for peer, sender, forwards, text in (
+            (42, 42, [self.source()], ""),
+            (2000000004, -bot.TOR_BOT_GROUP_ID, [], status()),
+        ):
+            message = self.message(text, user=sender, peer=peer, forwards=forwards)
+            await bot.order_handler(message)
+            self.assertIn("действующий аккаунт", message.answer.await_args.args[0])
+        self.assertFalse(self.members)
+        self.assertFalse(self.profiles)
+        self.api_messages.get_conversation_members.assert_not_awaited()
 
     async def test_real_sdk_long_poll_event_preserves_clickable_player_nickname(self):
         from vkbottle.tools.mini_types.bot.message import message_min
@@ -140,22 +201,62 @@ class TestToRProfiles(unittest.IsolatedAsyncioTestCase):
             await bot.order_handler(message)
         self.assertEqual(self.profiles["42"]["nickname"], "Северный ветер")
 
-    async def test_cropped_long_poll_event_loads_full_forward_before_parsing(self):
-        message = self.message(peer=42)
-        message.is_cropped = True
+    async def test_cropped_long_poll_event_retains_verified_link_in_raw_vk_response(self):
+        text, formatting = rich_card(effect=" • Потрошитель потрошителя (~4.5%)")
+        card = {"conversation_message_id": 2, "date": int(time.time()),
+                "from_id": -bot.TOR_BOT_GROUP_ID, "text": text, "format_data": formatting}
+        for private in (True, False):
+            root = {
+                "id": 100, "version": 10000000, "conversation_message_id": 1, "date": card["date"],
+                "from_id": 42 if private else card["from_id"],
+                "peer_id": 42 if private else self.settings["clan_chat_id"],
+                "text": "", "out": 0, "is_cropped": True, "fwd_messages": [],
+            }
+            full = dict(root, is_cropped=False)
+            if private:
+                full["fwd_messages"] = [card]
+            else:
+                full.update(text=text, format_data=formatting)
+            api = SimpleNamespace(request=AsyncMock(return_value={"response": {"items": [full]}}))
+            event = {"type": "message_new", "group_id": 123, "object": {"message": root}}
+            message = await bot.ProfileMessageView.get_message(event, api, False)
+            with patch.object(bot.Message, "answer", new=AsyncMock()):
+                await bot.order_handler(message)
+            api.request.assert_awaited_once_with("messages.getByConversationMessageId", {
+                "peer_id": root["peer_id"], "conversation_message_ids": [1],
+            })
+            self.assertEqual(self.profiles["42"]["nickname"], "Северный ветер")
+            if private:
+                self.assertFalse(self.members)
+            else:
+                self.assertEqual(self.members["42"]["nickname"], "Северный ветер")
 
-        async def restore():
-            message.fwd_messages = [self.source()]
+    async def test_full_response_missing_format_keeps_link_only_for_unchanged_card(self):
+        text, formatting = rich_card()
+        card = {"conversation_message_id": 2, "date": int(time.time()),
+                "from_id": -bot.TOR_BOT_GROUP_ID, "text": text, "format_data": formatting}
+        root = {"id": 100, "version": 10000000, "conversation_message_id": 1, "date": card["date"],
+                "from_id": 42, "peer_id": 42, "text": "", "out": 0,
+                "is_cropped": True, "fwd_messages": [card]}
+        event = {"type": "message_new", "group_id": 123, "object": {"message": root}}
+        for changed in (True, False):
+            raw_forward = {k: v for k, v in card.items() if k != "format_data"}
+            if changed:
+                raw_forward["text"] += "\n🔹 Изменённый статус"
+            full = dict(root, is_cropped=False, fwd_messages=[raw_forward])
+            api = SimpleNamespace(request=AsyncMock(return_value={"response": {"items": [full]}}))
+            message = await bot.ProfileMessageView.get_message(event, api, False)
+            with patch.object(bot.Message, "answer", new=AsyncMock()):
+                await bot.order_handler(message)
+            self.assertEqual("42" in self.profiles, not changed)
 
-        message.get_full_message = AsyncMock(side_effect=restore)
+    async def test_private_forward_without_nick_link_is_rejected_even_with_reply_and_peer(self):
+        source = self.source(status(nick="Северный ветер"), peer_id=42)
+        source.reply_message = SimpleNamespace(from_id=42, text="статус")
+        message = self.message(peer=42, forwards=[source])
         await bot.order_handler(message)
-        message.get_full_message.assert_awaited_once()
-        self.assertIn("42", self.profiles)
-
-    async def test_plain_nick_private_forward_with_original_peer_is_supported(self):
-        message = self.message(peer=42, forwards=[self.source(status(nick="Северный ветер"), peer_id=42)])
-        await bot.order_handler(message)
-        self.assertEqual(self.profiles["42"]["nickname"], "Северный ветер")
+        self.assertFalse(self.profiles)
+        self.assertIn("не удалось прочитать ссылку", message.answer.await_args.args[0])
 
     async def test_stale_wrong_owner_and_spoofed_cards_are_not_registered(self):
         cases = [

@@ -9,23 +9,21 @@ from unittest.mock import patch
 with patch.dict(os.environ, {"VK_TOKEN": "test-token"}):
     import bot
 from tor_profiles import parse_profile
-from test_tor_profiles import status
-
-
-def rich_card(user=42):
-    name = "Северный ветер"
-    text = status(nick=name)
-    offset = len(text[:text.index(name)].encode("utf-16-le")) // 2
-    return text, {"version": "1", "items": [{"type": "url", "offset": offset, "length": len(name), "url": f"https://vk.ru/id{user}"}]}
+from test_tor_profiles import rich_card
 
 
 class TestProfileFormat(unittest.TestCase):
     def test_unlinked_effect_suffix_after_clickable_nickname(self):
-        text, data = rich_card(43)
-        text = text.replace("Северный ветер", "Северный ветер • Хаотичный монстр (~5.67%)", 1)
+        text, data = rich_card(43, " • Хаотичный монстр (~5.67%)")
         profile = parse_profile(text, data)
         self.assertEqual(profile["user_id"], 43)
         self.assertEqual(profile["nickname"], "Северный ветер")
+
+    def test_link_on_effect_with_same_label_is_not_the_nickname_link(self):
+        text, data = rich_card(43, " • Северный ветер (~4.5%)")
+        item = data["items"][0]
+        item["offset"] = len(text[:text.rindex("Северный ветер")].encode("utf-16-le")) // 2
+        self.assertIsNone(parse_profile(text, data)["user_id"])
 
     def test_multiple_players_and_string_json(self):
         for uid in (42, 43, 208825850):

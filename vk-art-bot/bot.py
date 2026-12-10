@@ -21,7 +21,7 @@ from vkbottle.bot import Message, MessageEvent
 from vkbottle import KeyboardButtonColor
 
 from chat_guard import CommandLimiter, addressed_text, command_token, matches_command
-from tor_profiles import parse_profile, profile_owner, fresh_profile, preserve_message_format
+from tor_profiles import parse_profile, fresh_profile, preserve_message_format
 from vkbottle.dispatch.views.bot.message import BotMessageView
 from vkbottle.framework.labeler import BotLabeler
 
@@ -55,10 +55,41 @@ RB_TARGET_USER_IDS = [706284129, 629691481, 32162922, 342456805]
 
 class ProfileMessageView(BotMessageView):
     @staticmethod
-    async def get_message(event, ctx_api, replace_mention):
+    async def get_message(event, ctx_api, replace_mention, previous=None):
         message = await BotMessageView.get_message(event, ctx_api, replace_mention)
-        preserve_message_format(message, event.get("object", {}).get("message", {}))
+        preserve_message_format(message, event.get("object", {}).get("message", {}), previous)
         return message
+
+    @classmethod
+    async def get_full_message(cls, message):
+        # The typed API drops format_data from the message and its forwards.
+        response = await message.ctx_api.request("messages.getByConversationMessageId", {
+            "peer_id": message.peer_id,
+            "conversation_message_ids": [message.conversation_message_id],
+        })
+        items = response["response"]["items"]
+        raw = next((item for item in items if (
+            item.get("peer_id") == message.peer_id
+            and item.get("conversation_message_id") == message.conversation_message_id
+            and item.get("from_id") == message.from_id
+        )), None)
+        if raw is None or raw.get("is_cropped"):
+            raise ValueError("VK did not return the requested full message")
+        raw = dict(raw)
+        raw.setdefault("version", message.version)
+        raw["fwd_messages"] = raw.get("fwd_messages") or []
+        full = await cls.get_message(
+            {
+                "type": "message_new", "group_id": message.group_id,
+                "object": {"message": raw, "client_info": message.client_info},
+            },
+            message.ctx_api,
+            message.replace_mention,
+            previous=message,
+        )
+        full.state_peer = message.state_peer
+        full._is_full = True
+        return full
 
 
 bot = Bot(TOKEN, labeler=BotLabeler(message_view=ProfileMessageView()))
@@ -406,7 +437,7 @@ def extract_guild_name(message: Message, forwarded=None) -> Optional[str]:
         forwarded = get_customer_tor_profile(message, message.from_id)
     if forwarded is None:
         return None
-    parsed = parse_profile(forwarded.text or "")
+    parsed = parse_tor_message(forwarded)
     if parsed:
         return parsed["guild"]
 
@@ -453,14 +484,58 @@ def extract_nickname_from_profile(forwarded_text: str, user_id: int) -> str:
     return f"id{user_id}"
 
 
+def parse_tor_message(source):
+    if source.from_id == -TOR_BOT_GROUP_ID:
+        return parse_profile(source.text or "", getattr(source, "format_data", None))
+    return None
+
+
 def get_customer_tor_profile(message: Message, customer_id: int):
     for forwarded in unpack_fwd_messages(message):
-        if forwarded.from_id != -TOR_BOT_GROUP_ID:
-            continue
-        profile = parse_profile(forwarded.text or "", getattr(forwarded, "format_data", None))
-        if profile and profile_owner(profile, forwarded) == customer_id:
+        profile = parse_tor_message(forwarded)
+        if profile and profile["user_id"] == customer_id:
             return forwarded
     return None
+
+
+async def check_tor_account(message: Message, user_id: int) -> bool:
+    try:
+        users = await bot.api.users.get(user_ids=[user_id])
+    except Exception:
+        await message.answer("VK не смог проверить аккаунт владельца статуса. Попробуйте позже.")
+        return False
+    if any(user.id == user_id and not getattr(user, "deactivated", None) for user in users):
+        return True
+    await message.answer("Ссылка в нике ToR не ведёт на действующий аккаунт VK.")
+    return False
+
+
+async def check_clan_chat_membership(message: Message, user_id: int) -> bool:
+    """Look up the owner live in the conversation already checked by the clan handler."""
+    offset = 0
+    try:
+        while True:
+            page = await bot.api.messages.get_conversation_members(
+                peer_id=message.peer_id, offset=offset, count=100,
+            )
+            if any(
+                member.member_id == user_id and not getattr(member, "is_message_request", False)
+                for member in page.items
+            ):
+                return True
+            offset += len(page.items)
+            if offset >= page.count:
+                break
+            if not page.items:
+                raise ValueError("Incomplete conversation member list")
+    except Exception:
+        await message.answer(
+            "Не удалось проверить участников клановой беседы. "
+            "Попробуйте позже. Если ошибка повторится, проверьте права бота в беседе."
+        )
+        return False
+    await message.answer("Владелец карточки ToR сейчас не состоит в клановой беседе.")
+    return False
 
 
 def get_customer_tor_transfer_log(message: Message):
@@ -1041,16 +1116,20 @@ async def handle_clan_chat(message: Message) -> None:
             return
 
         # A. Только подлинная свежая карточка ToR с определённым владельцем.
-        profile = parse_profile(msg_text, getattr(source, "format_data", None)) if sender_id == -TOR_BOT_GROUP_ID else None
+        profile = parse_tor_message(source)
         if profile:
             if not fresh_profile(source, time.time()):
                 return
-            target_user_id = profile_owner(profile, source)
+            target_user_id = profile["user_id"]
             if not target_user_id:
                 await message.answer(
                     "Не удалось определить VK-ID владельца статуса ToR. "
                     "Перешлите свежую карточку с кликабельным ником игрока."
                 )
+                return
+            if not await check_tor_account(message, target_user_id):
+                return
+            if not await check_clan_chat_membership(message, target_user_id):
                 return
             user_key = str(target_user_id)
             customer_profiles[user_key] = customer_profile_record(profile, target_user_id, "clan_chat_status")
@@ -1096,6 +1175,8 @@ async def handle_clan_chat(message: Message) -> None:
 
                 if promo_uid:
                     p_key = str(promo_uid)
+                    if not await check_clan_chat_membership(message, int(promo_uid)):
+                        return
                     if p_key not in clan_members:
                         clan_members[p_key] = {
                             "nickname": promo_name or f"id{promo_uid}",
@@ -1735,7 +1816,7 @@ async def order_handler(message: Message):
 
     if getattr(message, "is_cropped", False):
         try:
-            await message.get_full_message()
+            message = await ProfileMessageView.get_full_message(message)
         except Exception as error:
             print(f"[WARNING] Не удалось получить полное сообщение: {error}")
             await message.answer("Не удалось прочитать сообщение целиком. Попробуйте переслать его ещё раз.")
@@ -1797,13 +1878,15 @@ async def order_handler(message: Message):
 
     # Проверка нового/пересланного профиля ToR
     if game_profile is not None:
-        parsed_profile = parse_profile(game_profile.text or "")
+        parsed_profile = parse_tor_message(game_profile)
         guild_name = parsed_profile["guild"]
         tariff = get_customer_tariff(guild_name)
         player_nick = parsed_profile["nickname"]
 
         if not fresh_profile(game_profile, time.time()):
             await message.answer("Этот профиль ToR старше 24 часов или не содержит корректной даты. Вызовите новый «статус» и перешлите его сюда.")
+            return
+        if not await check_tor_account(message, user_id):
             return
         customer_profiles[profile_key] = customer_profile_record(parsed_profile, user_id, "private_forward")
         save_customer_profiles()
@@ -1834,7 +1917,14 @@ async def order_handler(message: Message):
         return
 
     for forwarded in unpack_fwd_messages(message):
-        if forwarded.from_id == -TOR_BOT_GROUP_ID and parse_profile(forwarded.text or ""):
+        parsed_profile = parse_tor_message(forwarded)
+        if parsed_profile:
+            if parsed_profile["user_id"] is None:
+                await message.answer(
+                    "В нике не удалось прочитать ссылку на аккаунт VK. "
+                    "Перешлите исходный свежий статус ToR с кликабельным ником."
+                )
+                return
             await message.answer(
                 "Не удалось подтвердить, что этот профиль ToR принадлежит вам. "
                 "Перешлите свой свежий статус с кликабельным ником; чужая карточка не подходит."

@@ -25,6 +25,9 @@ class TestIntegratedCommands(unittest.IsolatedAsyncioTestCase):
         self.members, self.profiles, self.wishes, self.orders = {}, {}, {}, {}
         self.messages = SimpleNamespace(send=AsyncMock(return_value=17), edit=AsyncMock(), send_message_event_answer=AsyncMock())
         self.users = SimpleNamespace(get=AsyncMock(return_value=[SimpleNamespace(id=900, first_name="Офицер", online=1)]))
+        self.messages.get_conversation_members = AsyncMock(return_value=SimpleNamespace(
+            count=1, items=[SimpleNamespace(member_id=42)],
+        ))
         patcher = patch.multiple(
             bot, bot=SimpleNamespace(polling=SimpleNamespace(group_id=123), api=SimpleNamespace(messages=self.messages, users=self.users)),
             clan_settings=self.settings, clan_members=self.members, customer_profiles=self.profiles,
@@ -157,6 +160,7 @@ class TestIntegratedCommands(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.load_order_records(), {})
 
     async def test_profile_order_accept_complete_photo_delivers_once(self):
+        self.users.get.return_value = [SimpleNamespace(id=42)]
         await bot.order_handler(self.message(peer=42, forwards=[self.forward(status())]))
         order_text = ("🎨 ЗАКАЗ НА АРТ ИЗ ПРИЛОЖЕНИЯ\nРаса: Орк\nПол: Мужской\nСтиль: Аниме\n"
                       "Настроение: Боевой\nОписание персонажа:\nПерсонаж в доспехах на фоне снежных гор.")

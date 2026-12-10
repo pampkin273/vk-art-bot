@@ -20,6 +20,13 @@ def rich_card(user=42):
 
 
 class TestProfileFormat(unittest.TestCase):
+    def test_unlinked_effect_suffix_after_clickable_nickname(self):
+        text, data = rich_card(43)
+        text = text.replace("Северный ветер", "Северный ветер • Хаотичный монстр (~5.67%)", 1)
+        profile = parse_profile(text, data)
+        self.assertEqual(profile["user_id"], 43)
+        self.assertEqual(profile["nickname"], "Северный ветер")
+
     def test_multiple_players_and_string_json(self):
         for uid in (42, 43, 208825850):
             text, data = rich_card(uid)

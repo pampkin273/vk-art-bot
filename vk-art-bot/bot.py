@@ -21,6 +21,7 @@ from vkbottle.bot import Message, MessageEvent
 from vkbottle import KeyboardButtonColor
 
 from chat_guard import CommandLimiter, addressed_text, command_token, matches_command
+from tor_profiles import parse_profile, profile_owner, fresh_profile
 
 
 # ============================================================
@@ -60,7 +61,7 @@ CLAN_COMMANDS = {
     "/команды", "команды", "/помощь", "помощь", "/help", "help", "/меню", "меню",
     "/кланчат", "кланчат", "/сетчат", "/запроспрофилей", "запроспрофилей",
     "/сборпрофилей", "/статусы", "/офицеры", "офицеры", "/офицер", "офицер",
-    "/состав", "состав", "/клан", "клан", "/ресурсы", "ресурсы", "/руда", "руда",
+    "/состав", "состав", "/клан", "клан", "/ранг", "ранг", "/ресурсы", "ресурсы", "/руда", "руда",
     "#закреп", "закреп", "/созыв", "созыв",
 }
 CLAN_ARGUMENT_COMMANDS = {
@@ -395,6 +396,9 @@ def extract_guild_name(message: Message, forwarded=None) -> Optional[str]:
         forwarded = get_customer_tor_profile(message, message.from_id)
     if forwarded is None:
         return None
+    parsed = parse_profile(forwarded.text or "")
+    if parsed:
+        return parsed["guild"]
 
     match = re.search(
         r"(?:^|\n)\s*([^|\n]+?)\s*\|\s*ур\.?\s*\d+\s*\|",
@@ -412,6 +416,9 @@ def extract_nickname_from_profile(forwarded_text: str, user_id: int) -> str:
     """
     Извлекает игровой никнейм персонажа из текста карточки профиля ToR.
     """
+    parsed = parse_profile(forwarded_text)
+    if parsed:
+        return parsed["nickname"]
     # 1. Поиск кликабельной ссылки на конкретного игрока: [id208825850|Ярость всегда рядом]
     match_id = re.search(rf"\[id{user_id}\|([^\]]+)\]", forwarded_text, re.IGNORECASE)
     if match_id:
@@ -437,23 +444,11 @@ def extract_nickname_from_profile(forwarded_text: str, user_id: int) -> str:
 
 
 def get_customer_tor_profile(message: Message, customer_id: int):
-    for forwarded in forwarded_messages(message):
+    for forwarded in unpack_fwd_messages(message):
         if forwarded.from_id != -TOR_BOT_GROUP_ID:
             continue
-
-        profile_ids = re.findall(
-            r"\[id(\d+)\||@id(\d+)(?:\b|\])|"
-            r"vk\.com/id(\d+)\b|\bid(?::\s*|\s+)?(\d+)\b",
-            forwarded.text or "",
-            flags=re.IGNORECASE,
-        )
-        linked_ids = {
-            int(profile_id)
-            for match in profile_ids
-            for profile_id in match
-            if profile_id
-        }
-        if customer_id in linked_ids:
+        profile = parse_profile(forwarded.text or "")
+        if profile and profile_owner(profile, forwarded) == customer_id:
             return forwarded
     return None
 
@@ -533,8 +528,8 @@ def get_customer_tariff(guild_name: Optional[str]) -> dict:
     norm_rus = norm.replace("z", "з")
 
     # 100% бесплатные гильдии (наш клан Dha't'elle и братская 7-я рота)
-    if "dhatelle" in norm or any(k in norm_rus for k in ("7ярота", "7рота", "седьмаярота")):
-        label = "Соклановец Dha't'elle (Бесплатно)" if "dhatelle" in norm else "Братская гильдия 7-я рота (Бесплатно)"
+    if norm == "dhatelle" or norm_rus in {"7ярота", "7рота", "седьмаярота"}:
+        label = "Соклановец Dha't'elle (Бесплатно)" if norm == "dhatelle" else "Братская гильдия 7-я рота (Бесплатно)"
         return {
             "type": "free",
             "price": 0,
@@ -566,6 +561,16 @@ def get_customer_tariff(guild_name: Optional[str]) -> dict:
         "price": 500,
         "label": "Нейтрал (стандартная цена: 500 ₽)",
         "blocked": False,
+    }
+
+
+def customer_profile_record(profile: dict, user_id: int, source: str) -> dict:
+    tariff = get_customer_tariff(profile["guild"])
+    return {
+        "guild": profile["guild"], "nickname": profile["nickname"],
+        "profile_link": f"https://vk.com/id{user_id}",
+        "payment_type": tariff["type"], "price": tariff["price"],
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"), "source": source,
     }
 
 
@@ -754,7 +759,7 @@ async def handle_clan_chat(message: Message) -> None:
     3. Призыв к первичному сбору профилей (/запроспрофилей, /статусы).
     4. Управление офицерами (/офицеры, /офицер +, /офицер -).
     5. Просмотр звания и состава клана (/ранг, /состав).
-    6. Управление отслеживаемыми ресурсами (/ресурсы, /ресурсы +..., /ресурсы -...).
+    6. Просмотр ресурса (/ресурсы) и смена ресурса офицером (#закреп).
     7. Команда /созыв (тег не отбивших босса по сохранённому логу).
     8. Карточка статуса игрока ToR (статус) — сохранение с подтверждением в чат.
     9. Сообщения о повышении / понижении — обновление с подтверждением в чат.
@@ -785,6 +790,7 @@ async def handle_clan_chat(message: Message) -> None:
             f"Ваш статус: {role_label}\n\n"
             "👥 ДОСТУПНО ВСЕМ УЧАСТНИКАМ:\n"
             "• статус — вызвать карточку ToR (бот автоматически зафиксирует ваш ник и звание в базе)\n"
+            "• /ранг — посмотреть своё звание в базе клана\n"
             "• /состав (или /клан) — посмотреть состав клана по званиям\n"
             "• /ресурсы — текущий необходимый ресурс клана для добытчиков\n"
             "• /попрошайки — открыть список желаний участников беседы\n"
@@ -883,6 +889,14 @@ async def handle_clan_chat(message: Message) -> None:
             await message.answer(f"✅ Пользователь @id{target_uid} исключён из списка назначенных офицеров.")
         else:
             await message.answer(f"Пользователь @id{target_uid} не найден в списке назначенных офицеров.")
+        return
+
+    if clean_text_no_mention in {"/ранг", "ранг"}:
+        member = clan_members.get(str(message.from_id))
+        if member:
+            await message.answer(f"🎖 {member['nickname']}: {member.get('rank', 'Без звания')}.")
+        else:
+            await message.answer("Вас пока нет в составе клана. Вызовите свежий «статус» ToR в основном клановом чате.")
         return
 
     # 5. Просмотр состава клана (/состав, /клан)
@@ -987,17 +1001,22 @@ async def handle_clan_chat(message: Message) -> None:
         )
         return
 
+    # Игровые события принимаются только в привязанной клановой беседе.
+    if message.peer_id != clan_settings.get("clan_chat_id"):
+        return
+
     # 8. Анализ входящих и пересланных сообщений (статус, лог босса, споты ресурсов).
     # Используем только текст сообщения и реальные пересылки (fwd_messages),
     # исключая цитаты/ответы (reply_message), чтобы бот не реагировал на ответы к старому логу.
     candidate_messages = []
     if message.text:
-        candidate_messages.append((message.from_id, message.text, getattr(message, "date", None)))
+        candidate_messages.append(message)
     for fwd in unpack_fwd_messages(message):
         if fwd.text:
-            candidate_messages.append((fwd.from_id, fwd.text, getattr(fwd, "date", None)))
+            candidate_messages.append(fwd)
 
-    for sender_id, msg_text, msg_date in candidate_messages:
+    for source in candidate_messages:
+        sender_id, msg_text, msg_date = source.from_id, source.text, getattr(source, "date", None)
         # Проверка кланового закрепа (#закреп) в тексте или пересылке
         zakrep_ore = parse_zakrep_ore(msg_text)
         if zakrep_ore and message.from_id in get_officer_ids():
@@ -1011,90 +1030,38 @@ async def handle_clan_chat(message: Message) -> None:
             )
             return
 
-        # A. Проверка карточки статуса игрока (ToR статус)
-        is_status_card = (
-            sender_id == -TOR_BOT_GROUP_ID
-            and ("| ур" in msg_text.lower() or "|ур" in msg_text.lower())
-            and ("статус" in msg_text.lower() or "dha’t’elle" in msg_text.lower() or "dha't'elle" in msg_text.lower())
-        )
-        if is_status_card:
-            stat_match = re.search(
-                r"(?:^|\n)\s*([^\n|]+?)\s*\|\s*Ур\.?\s*\d+\s*\|\s*([^\n|]+)",
-                msg_text,
-                re.IGNORECASE,
-            )
-            if stat_match:
-                raw_guild = stat_match.group(1)
-                raw_rank = stat_match.group(2)
-                clean_guild = re.sub(r"^[🏠🏡🏰🏛⛺🛡⚔👑⚜️\W_]+\s*", "", raw_guild).strip()
-                clean_rank = re.sub(r"^[🏠🏡🏰🏛⛺🛡⚔👑⚜️\W_]+\s*", "", raw_rank).strip()
-
-                target_user_id = None
-                target_nickname = None
-
-                # Никнейм из карточки ToR (строка сразу под 📜 Статус)
-                nick_match = re.search(
-                    r"📜\s*Статус\s*\n\s*[🔹•👤]?\s*(?:\[id(\d+)\|([^\]]+)\]|([^\n|]+))",
-                    msg_text,
-                    re.IGNORECASE,
+        # A. Только подлинная свежая карточка ToR с определённым владельцем.
+        profile = parse_profile(msg_text) if sender_id == -TOR_BOT_GROUP_ID else None
+        if profile:
+            if not fresh_profile(source, time.time()):
+                return
+            target_user_id = profile_owner(profile, source)
+            if not target_user_id:
+                await message.answer(
+                    "Не удалось определить VK-ID владельца статуса ToR. "
+                    "Перешлите свежую карточку с кликабельным ником игрока."
                 )
-                if nick_match:
-                    if nick_match.group(1):
-                        target_user_id = int(nick_match.group(1))
-                        target_nickname = nick_match.group(2).strip()
-                    else:
-                        candidate_nick = nick_match.group(3).strip()
-                        target_nickname = re.sub(r"^[🔹•👤⚔️🛡⚜️\W_]+\s*", "", candidate_nick).strip()
-
-                # Если UID ещё не определён, ищем [id...|...] в тексте
-                if not target_user_id:
-                    id_match = re.search(r"\[id(\d+)\|([^\]]+)\]", msg_text)
-                    if id_match:
-                        target_user_id = int(id_match.group(1))
-                        if not target_nickname:
-                            target_nickname = id_match.group(2).strip()
-
-                # Если всё ещё нет UID, проверяем цитируемое сообщение или автора пересылки
-                if not target_user_id:
-                    if message.reply_message and message.reply_message.from_id > 0:
-                        target_user_id = message.reply_message.from_id
-                    elif message.from_id > 0:
-                        target_user_id = message.from_id
-
-                if target_user_id:
-                    user_key = str(target_user_id)
-                    already_recorded = user_key in clan_members
-                    final_nick = target_nickname or f"id{target_user_id}"
-                    clan_members[user_key] = {
-                        "nickname": final_nick,
-                        "guild": clean_guild or "Dha’t’elle",
-                        "rank": clean_rank,
-                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    }
+                return
+            user_key = str(target_user_id)
+            customer_profiles[user_key] = customer_profile_record(profile, target_user_id, "clan_chat_status")
+            save_customer_profiles()
+            if normalize_guild_name(profile["guild"]) != "dhatelle":
+                if clan_members.pop(user_key, None) is not None:
                     save_clan_members()
-
-                    # Автоматически регистрируем соклановца в базе профилей заказчиков (100% скидка)
-                    customer_profiles[user_key] = {
-                        "guild": clean_guild or "Dha’t’elle",
-                        "nickname": final_nick,
-                        "payment_type": "free",
-                        "price": 0,
-                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "source": "clan_chat_status",
-                    }
-                    save_customer_profiles()
-
-                    # Если профиль уже был записан ранее — обновляем тихо, без спама в чат
-                    if already_recorded:
-                        return
-
-                    # Отправляем подтверждение в чат только при первом сохранении профиля!
-                    await message.answer(
-                        f"✅ Профиль игрока @id{target_user_id} ({final_nick}) успешно сохранён в базе клана!\n"
-                        f"🏰 Гильдия: {clean_guild}\n"
-                        f"🎖 Звание: {clean_rank}"
-                    )
-                    return
+                return
+            already_recorded = user_key in clan_members
+            clan_members[user_key] = {
+                "nickname": profile["nickname"], "guild": profile["guild"],
+                "rank": profile["rank"], "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            }
+            save_clan_members()
+            if not already_recorded:
+                await message.answer(
+                    f"✅ Профиль игрока @id{target_user_id} ({profile['nickname']}) успешно сохранён в базе клана!\n"
+                    f"🏰 Гильдия: {profile['guild']}\n"
+                    f"🎖 Звание: {profile['rank']}"
+                )
+            return
 
         # B. Проверка сообщений о повышении / понижении
         if sender_id == -TOR_BOT_GROUP_ID:
@@ -1104,6 +1071,8 @@ async def handle_clan_chat(message: Message) -> None:
                 re.IGNORECASE,
             )
             if promo_match:
+                if not fresh_profile(source, time.time(), max_age=600):
+                    return
                 promo_uid = promo_match.group(1) or promo_match.group(3)
                 promo_name = (promo_match.group(2) or promo_match.group(4) or promo_match.group(5) or "").strip()
                 action_word = promo_match.group(6)
@@ -1186,6 +1155,8 @@ async def handle_clan_chat(message: Message) -> None:
         if sender_id == -TOR_BOT_GROUP_ID:
             res_match = re.search(r"место\s+добычи\s+«([^»]+)»", msg_text, re.IGNORECASE)
             if res_match:
+                if message.from_id <= 0:
+                    return
                 resource_name = res_match.group(1).strip()
                 norm_res = normalize(resource_name)
                 canonical_res = CANONICAL_RESOURCES.get(norm_res)
@@ -1597,6 +1568,9 @@ async def delete_artist_orders(message: Message) -> None:
         if first_number > last_number:
             await message.answer("В диапазоне сначала укажи меньший номер.")
             return
+        if first_number < 1 or last_number > len(open_orders):
+            await message.answer(f"Номер вне списка. Сейчас открытых заказов: {len(open_orders)}.")
+            return
         selected_numbers = list(range(first_number, last_number + 1))
     elif re.fullmatch(r"\d+(?:\s+\d+)*", selection):
         selected_numbers = [int(number) for number in selection.split()]
@@ -1749,6 +1723,14 @@ async def order_handler(message: Message):
     Обрабатывает анкету в ЛС и раздельные функции в беседах.
     """
 
+    if getattr(message, "is_cropped", False):
+        try:
+            await message.get_full_message()
+        except Exception as error:
+            print(f"[WARNING] Не удалось получить полное сообщение: {error}")
+            await message.answer("Не удалось прочитать сообщение целиком. Попробуйте переслать его ещё раз.")
+            return
+
     # --------------------------------------------------------
     # Жёсткая изоляция ЛС
     # --------------------------------------------------------
@@ -1805,35 +1787,24 @@ async def order_handler(message: Message):
 
     # Проверка нового/пересланного профиля ToR
     if game_profile is not None:
-        guild_name = extract_guild_name(message, game_profile) or "Без гильдии"
+        parsed_profile = parse_profile(game_profile.text or "")
+        guild_name = parsed_profile["guild"]
         tariff = get_customer_tariff(guild_name)
-        player_nick = extract_nickname_from_profile(game_profile.text or "", user_id)
+        player_nick = parsed_profile["nickname"]
 
+        if not fresh_profile(game_profile, time.time()):
+            await message.answer("Этот профиль ToR старше 24 часов или не содержит корректной даты. Вызовите новый «статус» и перешлите его сюда.")
+            return
+        customer_profiles[profile_key] = customer_profile_record(parsed_profile, user_id, "private_forward")
+        save_customer_profiles()
+        if normalize_guild_name(guild_name) != "dhatelle" and clan_members.pop(profile_key, None) is not None:
+            save_clan_members()
         if tariff.get("blocked"):
-            customer_profiles[profile_key] = {
-                "guild": guild_name,
-                "nickname": player_nick,
-                "profile_link": f"https://vk.com/id{user_id}",
-                "payment_type": tariff["type"],
-                "price": tariff["price"],
-                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            }
-            save_customer_profiles()
             await message.answer(
                 f"⛔ Гильдия определена: «{guild_name}».\n"
                 "К сожалению, для представителей вашей гильдии оформление заказов заблокировано."
             )
             return
-
-        customer_profiles[profile_key] = {
-            "guild": guild_name,
-            "nickname": player_nick,
-            "profile_link": f"https://vk.com/id{user_id}",
-            "payment_type": tariff["type"],
-            "price": tariff["price"],
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        }
-        save_customer_profiles()
 
         disclaimer = (
             f"👤 Персонаж: {player_nick} (https://vk.com/id{user_id})\n"
@@ -1851,6 +1822,14 @@ async def order_handler(message: Message):
             keyboard=main_keyboard(),
         )
         return
+
+    for forwarded in unpack_fwd_messages(message):
+        if forwarded.from_id == -TOR_BOT_GROUP_ID and parse_profile(forwarded.text or ""):
+            await message.answer(
+                "Не удалось подтвердить, что этот профиль ToR принадлежит вам. "
+                "Перешлите свой свежий статус с кликабельным ником; чужая карточка не подходит."
+            )
+            return
 
     # Если профиля ещё нет в базе
     if profile_key not in customer_profiles:
@@ -2045,12 +2024,14 @@ async def handle_tor_store_payment(message: Message, forwarded, match):
     """
     now_ts = int(datetime.now().timestamp())
     msg_date = getattr(forwarded, "date", None)
-    if not msg_date or (now_ts - int(msg_date)) > 86400:
+    if not fresh_profile(forwarded, now_ts):
         await message.answer(
             "⚠️ Этот чек перевода устарел (старше 24 часов) или не содержит метки времени.\n"
             "Пожалуйста, перешлите свежий чек передачи ядер/RND из игры ToR."
         )
         return
+    if isinstance(msg_date, datetime):
+        msg_date = int(msg_date.timestamp())
 
     raw_amount_str = re.sub(r"[\s,.]+", "", match.group(1))
     try:

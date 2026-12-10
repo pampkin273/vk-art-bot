@@ -80,6 +80,7 @@ class TestChatCommands(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.answer.await_count, 4)
 
     async def test_forwarded_game_log_is_not_blocked_after_command_limit(self):
+        self.settings["clan_chat_id"] = 2000000015
         message = self.message("/команды")
         await bot.handle_clan_chat(message)
         await bot.handle_clan_chat(message)

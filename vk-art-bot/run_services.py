@@ -24,7 +24,7 @@ def configured_app():
     secret = os.environ.get("VK_APP_SECRET", "")
     token = os.environ.get("VK_TOKEN", "")
     app_id = os.environ.get("VK_APP_ID", "54848001")
-    config = json.loads((ROOT / "miniapp" / "admin_config.json").read_text(encoding="utf-8"))
+    config = json.loads((ROOT / "admin_config.json").read_text(encoding="utf-8"))
     app = create_app(
         os.environ.get("MARKET_DB", str(data_dir / "market.sqlite3")),
         secret or secrets.token_urlsafe(32),
@@ -32,29 +32,24 @@ def configured_app():
         allowed_origins=os.environ.get("MARKET_ALLOWED_ORIGINS", "").split(),
         admin_ids=set(config["adminIds"]),
         serve_static=False,
+        owner_id=config["superAdminId"],
+        legacy_clan_settings=data_dir / "clan_settings.json",
     )
     missing = [name for name in ("VK_TOKEN", "VK_APP_SECRET") if not os.environ.get(name)]
 
     @web.middleware
     async def require_configuration(request, handler):
-        if not secret and request.path.startswith("/api/market") and request.method in {"POST", "DELETE"}:
+        if not secret and request.path.startswith("/api/") and request.method in {"POST", "DELETE"}:
             return web.json_response(
-                {"error": "Публикация будет доступна после настройки ключа приложения на сервере."}, status=503
+                {"error": "Запись будет доступна после настройки ключа приложения на сервере."}, status=503
             )
         return await handler(request)
 
     async def health(request):
         return web.json_response({"status": "setup" if missing else "ready", "missing": missing})
 
-    async def subscriptions(request):
-        path = data_dir / "store_subscriptions.json"
-        if not path.exists():
-            return web.json_response([])
-        return web.FileResponse(path, headers={"Cache-Control": "no-store"})
-
     app.middlewares.append(require_configuration)
     app.router.add_get("/health", health)
-    app.router.add_get("/store_subscriptions.json", subscriptions)
     app.router.add_static("/", ROOT / "miniapp")
     return app, bool(token), missing
 

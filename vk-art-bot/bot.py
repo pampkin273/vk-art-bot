@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import os
 import random
@@ -121,11 +120,6 @@ WISH_STORE = os.path.join(DATA_DIR, "wishes.json")
 PROFILE_STORE = os.path.join(DATA_DIR, "customer_profiles.json")
 CLAN_MEMBERS_STORE = os.path.join(DATA_DIR, "clan_members.json")
 CLAN_SETTINGS_STORE = os.path.join(DATA_DIR, "clan_settings.json")
-SUBSCRIPTIONS_STORE = (
-    os.path.join(DATA_DIR, "store_subscriptions.json")
-    if os.getenv("DATA_DIR")
-    else os.path.join(os.path.dirname(__file__), "miniapp", "store_subscriptions.json")
-)
 
 
 # ============================================================
@@ -388,22 +382,6 @@ def is_lieutenant_or_higher(rank: Optional[str]) -> bool:
     return any(keyword in norm for keyword in higher_keywords)
 
 
-def forwarded_messages(message: Message):
-    pending = []
-    if message.reply_message:
-        pending.append(message.reply_message)
-    if message.fwd_messages:
-        pending.extend(message.fwd_messages)
-
-    while pending:
-        forwarded = pending.pop(0)
-        yield forwarded
-        if getattr(forwarded, "reply_message", None):
-            pending.append(forwarded.reply_message)
-        if getattr(forwarded, "fwd_messages", None):
-            pending.extend(forwarded.fwd_messages or [])
-
-
 def unpack_fwd_messages(message: Message):
     """Рекурсивно извлекает только пересланные сообщения (fwd_messages), исключая цитирование/ответы (reply_message)."""
     pending = list(message.fwd_messages or [])
@@ -536,53 +514,6 @@ async def check_clan_chat_membership(message: Message, user_id: int) -> bool:
         return False
     await message.answer("Владелец карточки ToR сейчас не состоит в клановой беседе.")
     return False
-
-
-def get_customer_tor_transfer_log(message: Message):
-    """
-    Проверяет пересланные сообщения на наличие чека передачи валюты из официального бота ToR (-227820718).
-    """
-    for forwarded in forwarded_messages(message):
-        if forwarded.from_id != -TOR_BOT_GROUP_ID:
-            continue
-        text = forwarded.text or ""
-        match = re.search(
-            r"(?:✅\s*)?Вы успешно передали\s+([\d\s,.]+)\s*(ядер|ядра|ядро|rnd|рнд)\s+игроку\s+([^.\n]+)",
-            text,
-            re.IGNORECASE,
-        )
-        if match:
-            return forwarded, match
-    return None, None
-
-
-def sync_subscriptions_to_miniapp():
-    """
-    Синхронизирует активные подписки из clan_settings в miniapp/store_subscriptions.json.
-    """
-    subs = [{
-        "userId": 208825850,
-        "userNick": "geek_mann",
-        "expiresAt": 253402300799000,
-        "grantedBy": "root"
-    }]
-    store_subs = clan_settings.get("store_subscriptions", {})
-    now_ts = int(datetime.now().timestamp())
-    for uid_str, data in store_subs.items():
-        exp = data.get("expires_at", 0)
-        if exp > now_ts:
-            subs.append({
-                "userId": data.get("user_id"),
-                "userNick": data.get("nickname"),
-                "expiresAt": exp * 1000,
-                "amount": data.get("amount"),
-                "currency": data.get("currency")
-            })
-    sub_path = SUBSCRIPTIONS_STORE
-    try:
-        safe_save_json(sub_path, subs)
-    except Exception as e:
-        print(f"[WARNING] Не удалось синхронизировать store_subscriptions.json: {e}")
 
 
 def normalize_guild_name(guild_name: str) -> str:
@@ -1867,12 +1798,6 @@ async def order_handler(message: Message):
         )
         return
 
-    # Проверка на оплату Торговой Лавки (чек из ToR)
-    transfer_msg, transfer_match = get_customer_tor_transfer_log(message)
-    if transfer_msg is not None:
-        await handle_tor_store_payment(message, transfer_msg, transfer_match)
-        return
-
     profile_key = str(user_id)
     game_profile = get_customer_tor_profile(message, user_id)
 
@@ -2116,101 +2041,6 @@ async def handle_app_order_message(message: Message):
             f"⚠️ Ошибка при передаче заказа в чат художников: {order_id_or_err}.\n"
             "Пожалуйста, свяжитесь с гарантом Дашей (@motheroftor)."
         )
-
-
-async def handle_tor_store_payment(message: Message, forwarded, match):
-    """
-    Проверяет пересланный чек ToR (-227820718) и выдает подписку на Торговую лавку.
-    """
-    now_ts = int(datetime.now().timestamp())
-    msg_date = getattr(forwarded, "date", None)
-    if not fresh_profile(forwarded, now_ts):
-        await message.answer(
-            "⚠️ Этот чек перевода устарел (старше 24 часов) или не содержит метки времени.\n"
-            "Пожалуйста, перешлите свежий чек передачи ядер/RND из игры ToR."
-        )
-        return
-    if isinstance(msg_date, datetime):
-        msg_date = int(msg_date.timestamp())
-
-    raw_amount_str = re.sub(r"[\s,.]+", "", match.group(1))
-    try:
-        amount = int(raw_amount_str)
-    except ValueError:
-        amount = 0
-
-    curr_str = match.group(2).lower()
-    currency = "rnd" if ("rnd" in curr_str or "рнд" in curr_str) else "cores"
-
-    cores_price = clan_settings.get("cores_price", 27000)
-    rnd_price = clan_settings.get("rnd_price", 1000)
-    required = rnd_price if currency == "rnd" else cores_price
-
-    if amount < required:
-        curr_label = "RND" if currency == "rnd" else "ядер 🔮"
-        await message.answer(
-            f"⚠️ Недостаточная сумма перевода!\n"
-            f"Передано: {amount:,} {curr_label}.\n"
-            f"Требуется минимум: {required:,} {curr_label}."
-        )
-        return
-
-    recipient = match.group(3).strip().lower()
-    valid_recips = ["ярость всегда рядом", "geek_mann", "208825850", "тразир"]
-    if not any(vr in recipient for vr in valid_recips):
-        await message.answer(
-            "⛔ Ошибка получателя!\n"
-            "Перевод должен быть адресован персонажу «Ярость всегда рядом» (vk.com/id208825850)."
-        )
-        return
-
-    log_key = hashlib.sha256(f"{msg_date}:{forwarded.from_id}:{(forwarded.text or '').strip()}".encode("utf-8")).hexdigest()
-    used_logs = clan_settings.setdefault("used_tor_logs", [])
-    if log_key in used_logs:
-        await message.answer("⛔ Этот чек перевода уже был активирован ранее!")
-        return
-    used_logs.append(log_key)
-
-    user_id = message.from_id
-    user_key = str(user_id)
-    store_subs = clan_settings.setdefault("store_subscriptions", {})
-    rent_days = clan_settings.get("rent_days", 30)
-    duration_sec = rent_days * 86400
-
-    current_exp = store_subs.get(user_key, {}).get("expires_at", 0)
-    base_ts = max(now_ts, current_exp)
-    new_exp = base_ts + duration_sec
-
-    user_nick = None
-    if user_key in clan_members:
-        user_nick = clan_members[user_key].get("nickname")
-    elif user_key in customer_profiles:
-        user_nick = customer_profiles[user_key].get("nickname")
-    if not user_nick:
-        user_info = await get_user_name(user_id)
-        user_nick = f"{user_info[0]} {user_info[1]}".strip() if user_info else f"Игрок #{user_id}"
-
-    store_subs[user_key] = {
-        "user_id": user_id,
-        "nickname": user_nick,
-        "expires_at": new_exp,
-        "activated_at": now_ts,
-        "amount": amount,
-        "currency": currency,
-    }
-    save_clan_settings()
-    sync_subscriptions_to_miniapp()
-
-    exp_date_str = datetime.fromtimestamp(new_exp).strftime("%d.%m.%Y")
-    curr_label = "RND 🪙" if currency == "rnd" else "ядер 🔮"
-    await message.answer(
-        f"✅ Оплата аренды Торговой лавки ({amount:,} {curr_label}) подтверждена!\n\n"
-        f"🏪 Ваша торговая лавка в мини-приложении Dha’t’elle успешно активирована на {rent_days} дней (до {exp_date_str})!\n\n"
-        "🔥 Ваши товары на Рынке получили наивысший VIP-приоритет и будут отображаться на самом верху списка, "
-        "а покупатели смогут нажать «В лавку» и открыть вашу персональную витрину.\n\n"
-        "📱 Откройте мини-приложение, чтобы выставить свои товары!",
-        keyboard=main_keyboard()
-    )
 
 
 # ============================================================

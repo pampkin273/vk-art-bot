@@ -102,6 +102,7 @@ function switchTab(tabId) {
 
   if (tabId === 'tab-admin') {
     renderAdminPanel();
+    void refreshAdminPanel();
   }
   if (tabId === 'tab-market') refreshMarket();
 
@@ -437,8 +438,8 @@ function renderMarketList() {
   // 2. Лоты обычных продавцов без лавки идут внизу.
   // 3. Внутри категории более новые лоты сверху.
   filtered.sort((a, b) => {
-    const aSub = hasStorefrontSubscription(a.sellerContact || a.seller);
-    const bSub = hasStorefrontSubscription(b.sellerContact || b.seller);
+    const aSub = hasStorefrontSubscription(a.sellerId);
+    const bSub = hasStorefrontSubscription(b.sellerId);
     if (aSub && !bSub) return -1;
     if (!aSub && bSub) return 1;
     return (b.id || 0) - (a.id || 0);
@@ -463,7 +464,7 @@ function renderItemCard(item, isInsideStorefront = false) {
   const catName = categoryLabels[item.category] || '📦 Предмет';
 
   // Проверяем подписку на лавку у продавца
-  const hasSub = hasStorefrontSubscription(item.sellerContact || item.seller);
+  const hasSub = hasStorefrontSubscription(item.sellerId);
 
   // Форматирование двойной цены
   let pricesHtml = '';
@@ -592,6 +593,7 @@ function contactSeller(itemTitle, seller, contact) {
 // ============================================================
 
 function openStorefront(sellerName, sellerContact, sellerGuild, sellerId) {
+  if (!hasStorefrontSubscription(sellerId)) return;
   playRetroSound('tab');
   currentStoreSeller = Number(sellerId);
 
@@ -850,105 +852,48 @@ async function publishAllLots() {
 }
 
 // ============================================================
-// STORE SUBSCRIPTIONS & TOR PAYMENT VERIFICATION
+// РУЧНАЯ АРЕНДА ЛАВОК И ПРАВА MINI APP
 // ============================================================
 
-const DEFAULT_ADMIN_SETTINGS = {
-  coresPrice: 27000,
-  rndPrice: 1000,
-  rentDays: 30,
-  recipientName: 'Ярость всегда рядом',
-  recipientId: 208825850
-};
+let viewer = { userId: 0, role: 'player' };
+let storefrontState = { tariff: null, subscriptions: [], contactIds: [] };
+let storefrontRequest = 0;
+let adminState = null;
+let adminRequest = 0;
+let viewerRequest = 0;
+let adminWriting = false;
+const pendingStorefrontActions = new Map();
 
-function loadAdminSettings() {
-  try {
-    const saved = localStorage.getItem('dhatelle_admin_settings');
-    if (saved) {
-      return { ...DEFAULT_ADMIN_SETTINGS, ...JSON.parse(saved) };
-    }
-  } catch (e) {}
-  return { ...DEFAULT_ADMIN_SETTINGS };
-}
-
-function saveAdminSettings() {
-  const coresInput = document.getElementById('cfg-cores-price');
-  const rndInput = document.getElementById('cfg-rnd-price');
-  const daysInput = document.getElementById('cfg-rent-days');
-
-  const settings = {
-    coresPrice: coresInput ? parseInt(coresInput.value, 10) || 27000 : 27000,
-    rndPrice: rndInput ? parseInt(rndInput.value, 10) || 1000 : 1000,
-    rentDays: daysInput ? parseInt(daysInput.value, 10) || 30 : 30,
-    recipientName: 'Ярость всегда рядом',
-    recipientId: 208825850
-  };
-
-  try {
-    localStorage.setItem('dhatelle_admin_settings', JSON.stringify(settings));
-    playRetroSound('success');
-    showToast('Настройки тарифов аренды сохранены!', '💾');
-  } catch (e) {
-    showToast('Ошибка сохранения настроек', '⚠️');
-  }
-}
-
-function loadSubscriptions() {
-  try {
-    const saved = localStorage.getItem('dhatelle_store_subscriptions');
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch (e) {}
-  return [];
-}
-
-function saveSubscriptions(subs) {
-  try {
-    localStorage.setItem('dhatelle_store_subscriptions', JSON.stringify(subs));
-  } catch (e) {}
-}
-
-function hasStorefrontSubscription(sellerIdentity) {
-  if (!sellerIdentity) return false;
-  const str = String(sellerIdentity).toLowerCase().replace('@', '').trim();
-
-  // geek_mann (208825850) / Ярость всегда рядом — создатель и супер-админ, лавка активна бессрочно
-  if (str === '208825850' || str === 'id208825850' || str === 'geek_mann' || str === 'ярость всегда рядом' || str === 'тразир') {
-    return true;
-  }
-
-  const subs = loadSubscriptions();
-  const now = Date.now();
-
-  return subs.some(sub => {
-    if (sub.expiresAt && sub.expiresAt < now) return false;
-    const subUid = String(sub.userId || '').toLowerCase();
-    const subNick = String(sub.userNick || '').toLowerCase().replace('@', '');
-    return str === subUid || str === `id${subUid}` || str === subNick;
-  });
+function hasStorefrontSubscription(sellerId) {
+  return storefrontState.subscriptions.some(sub =>
+    sub.userId === Number(sellerId) && (sub.expiresAt === null || sub.expiresAt > Date.now()));
 }
 
 function isCurrentUserSubscribed() {
-  return hasStorefrontSubscription(currentUserId) || hasStorefrontSubscription(currentUserName);
+  return viewer.userId > 0 && hasStorefrontSubscription(viewer.userId);
+}
+
+function showRentDetails() {
+  const { tariff, contactIds } = storefrontState;
+  const tariffs = document.getElementById('rent-tariffs');
+  tariffs?.classList.toggle('hidden', !tariff);
+  if (tariff) {
+    document.getElementById('rent-days-label').textContent = tariff.rentDays;
+    document.getElementById('rent-cores-val').textContent = tariff.coresPrice.toLocaleString();
+    document.getElementById('rent-rnd-val').textContent = tariff.rndPrice.toLocaleString();
+  }
+  const contacts = document.getElementById('rent-admin-contacts');
+  if (contacts) {
+    contacts.innerHTML = contactIds.map(id => `<a class="pixel-btn sm-btn" href="https://vk.me/id${id}" target="_blank" rel="noopener noreferrer">Написать id${id}</a>`).join('') ||
+      'Список администраторов пока недоступен. Попробуйте открыть окно позже.';
+  }
 }
 
 function openRentStoreModal() {
   playRetroSound('click');
-  const settings = loadAdminSettings();
-
-  const daysLabel = document.getElementById('rent-days-label');
-  const coresVal = document.getElementById('rent-cores-val');
-  const rndVal = document.getElementById('rent-rnd-val');
-  const recipLabel = document.getElementById('rent-recipient-label');
-
-  if (daysLabel) daysLabel.textContent = settings.rentDays;
-  if (coresVal) coresVal.textContent = settings.coresPrice.toLocaleString();
-  if (rndVal) rndVal.textContent = settings.rndPrice.toLocaleString();
-  if (recipLabel) recipLabel.textContent = settings.recipientName;
-
+  showRentDetails();
   document.getElementById('rent-store-modal')?.classList.remove('hidden');
+  void syncRemoteSubscriptions();
 }
 
 function closeRentStoreModal() {
@@ -956,347 +901,266 @@ function closeRentStoreModal() {
   document.getElementById('rent-store-modal')?.classList.add('hidden');
 }
 
-// ============================================================
-// ADMIN PANEL (УПРАВЛЕНИЕ ПРИЛОЖЕНИЕМ И ДОСТУПОМ)
-// ============================================================
-
-const SUPER_ADMIN_ID = 208825850; // geek_mann (Вы / Создатель)
-
-function loadAdminUsers() {
+async function syncRemoteSubscriptions() {
+  const sequence = ++storefrontRequest;
   try {
-    const saved = localStorage.getItem('dhatelle_admin_users');
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch (e) {}
-  return [SUPER_ADMIN_ID];
-}
-
-function saveAdminUsers(users) {
-  try {
-    if (!users.includes(SUPER_ADMIN_ID)) users.unshift(SUPER_ADMIN_ID);
-    localStorage.setItem('dhatelle_admin_users', JSON.stringify(users));
-  } catch (e) {}
-}
-
-async function syncRemoteAdminConfig() {
-  try {
-    const res = await fetch('admin_config.json?t=' + Date.now());
-    if (res.ok) {
-      const config = await res.json();
-      if (config && Array.isArray(config.adminIds)) {
-        const localAdmins = loadAdminUsers();
-        let changed = false;
-        config.adminIds.forEach(id => {
-          const numId = Number(id);
-          if (!localAdmins.some(a => Number(a) === numId || String(a) === String(id))) {
-            localAdmins.push(numId || id);
-            changed = true;
-          }
-        });
-        if (changed) {
-          saveAdminUsers(localAdmins);
-          checkAdminAccess();
-        }
-      }
-    }
-  } catch (e) {}
+    const state = await marketClient.apiRequest('/api/storefronts');
+    if (sequence !== storefrontRequest) return false;
+    storefrontState = state;
+    renderMarketList();
+    updateMarketStoreActionButton();
+    showRentDetails();
+    if (currentStoreSeller !== null && !hasStorefrontSubscription(currentStoreSeller)) closeStorefront();
+    return true;
+  } catch (error) {
+    return false;
+  }
 }
 
 function isUserAdmin(userId) {
-  const uid = Number(userId);
-  if (uid === SUPER_ADMIN_ID) return true;
-  if (typeof VOS_USER_IDS !== 'undefined' && VOS_USER_IDS.includes(uid)) return true;
-  const list = loadAdminUsers();
-  return list.some(item => Number(item) === uid || String(item).toLowerCase() === String(userId).toLowerCase());
+  return viewer.userId > 0 && viewer.userId === Number(userId) && ['owner', 'admin'].includes(viewer.role);
+}
+
+async function refreshViewer() {
+  if (!marketClient.userId) return;
+  const sequence = ++viewerRequest;
+  try {
+    const identity = await marketClient.apiRequest('/api/viewer', { authenticated: true });
+    if (sequence !== viewerRequest) return;
+    if (viewer.role !== identity.role || viewer.userId !== identity.userId) {
+      adminState = null;
+      adminRequest++;
+      oracleProposals = [];
+    }
+    viewer = identity;
+    if (currentUserId !== identity.userId) {
+      applyUserIdentity(identity.userId, `Игрок #${identity.userId}`);
+    }
+    checkAdminAccess();
+    updateMarketStoreActionButton();
+    if (isUserAdmin(currentUserId)) await refreshAdminPanel();
+  } catch (error) {
+    if (sequence !== viewerRequest) return;
+    viewer = { userId: 0, role: 'player' };
+    adminState = null;
+    adminRequest++;
+    oracleProposals = [];
+    checkAdminAccess();
+    updateMarketStoreActionButton();
+  }
 }
 
 function checkAdminAccess() {
   const navBtn = document.getElementById('nav-admin');
   const adminSection = document.getElementById('tab-admin');
   const isAdmin = isUserAdmin(currentUserId);
+  navBtn?.classList.toggle('hidden', !isAdmin);
+  if (adminSection) adminSection.style.display = isAdmin ? '' : 'none';
+  if (!isAdmin && document.querySelector('.nav-btn.active')?.id === 'nav-admin') switchTab('tab-market');
+  updateProposalsBadge();
+}
 
-  if (isAdmin) {
-    if (navBtn) navBtn.classList.remove('hidden');
-    if (adminSection) adminSection.style.display = '';
-  } else {
-    if (navBtn) navBtn.classList.add('hidden');
-    if (adminSection) adminSection.style.display = 'none';
-    const activeNav = document.querySelector('.nav-btn.active');
-    if (activeNav && activeNav.id === 'nav-admin') {
-      switchTab('tab-market');
+async function refreshAdminPanel() {
+  const sequence = ++adminRequest;
+  try {
+    const state = await marketClient.apiRequest('/api/admin', { authenticated: true });
+    if (sequence === adminRequest && isUserAdmin(currentUserId)) {
+      adminState = state;
+      oracleProposals = state.proposals;
+      renderAdminPanel();
+    }
+  } catch (error) {
+    if (sequence === adminRequest && [401, 403].includes(error.status)) {
+      viewer = { userId: error.status === 403 ? viewer.userId : 0, role: 'player' };
+      adminState = null;
+      oracleProposals = [];
+      checkAdminAccess();
     }
   }
 }
 
 function renderAdminPanel() {
-  if (!isUserAdmin(currentUserId)) return;
-
-  // 1. Тарифы
-  const settings = loadAdminSettings();
-  const coresInput = document.getElementById('cfg-cores-price');
-  const rndInput = document.getElementById('cfg-rnd-price');
-  const daysInput = document.getElementById('cfg-rent-days');
-
-  if (coresInput) coresInput.value = settings.coresPrice;
-  if (rndInput) rndInput.value = settings.rndPrice;
-  if (daysInput) daysInput.value = settings.rentDays;
-
-  // 2. Список администраторов
-  const adminList = loadAdminUsers();
-  const adminsContainer = document.getElementById('admins-list-container');
-  if (adminsContainer) {
-    adminsContainer.innerHTML = adminList.map(adm => {
-      const isRoot = Number(adm) === SUPER_ADMIN_ID;
-      const removeBtn = isRoot
-        ? `<span class="pixel-badge gold-badge" style="font-size:7px;">ROOT</span>`
-        : `<button type="button" class="remove-admin-btn" onclick="removeAdminUser('${adm}')">✕</button>`;
-      return `
-        <div class="admin-user-pill">
-          <span class="admin-user-name">${isRoot ? '👑 ' : '👤 '}${escapeHtml(String(adm))}</span>
-          ${removeBtn}
-        </div>
-      `;
-    }).join('');
-  }
-
-  // 3. Активные лавки игроков
-  const subs = loadSubscriptions();
-  const now = Date.now();
-  const activeSubs = subs.filter(s => s.expiresAt > now);
-
-  const countElem = document.getElementById('active-stores-count');
-  if (countElem) countElem.textContent = activeSubs.length + 1; // +1 geek_mann (бессрочно)
-
-  const storesContainer = document.getElementById('active-stores-list');
-  if (storesContainer) {
-    let html = `
-      <div class="store-row-card vip-permanent">
-        <div class="store-row-info">
-          <b class="store-row-nick">👑 geek_mann / Ярость всегда рядом (id208825850)</b>
-          <span class="store-row-time">Статус: Бессрочно (Создатель)</span>
-        </div>
-        <span class="pixel-badge gold-badge">SUPER ROOT</span>
-      </div>
-    `;
-
-    if (activeSubs.length === 0) {
-      html += `
-        <div style="text-align: center; padding: 14px; color: var(--text-dim); font-size: 10px;">
-          Нет других арендованных лавок на данный момент.
-        </div>
-      `;
-    } else {
-      html += activeSubs.map(s => {
-        const remainingDays = Math.max(1, Math.ceil((s.expiresAt - now) / (1000 * 60 * 60 * 24)));
-        const targetId = s.userId || s.userNick;
-        return `
-          <div class="store-row-card">
-            <div class="store-row-info">
-              <b class="store-row-nick">🏪 ${escapeHtml(s.userNick || 'Игрок')} (id${s.userId || '?'})</b>
-              <span class="store-row-time">Осталось: ${remainingDays} дн. (до ${new Date(s.expiresAt).toLocaleDateString()})</span>
-            </div>
-            <button type="button" class="pixel-btn sm-btn reject-btn" onclick="revokeStorefront('${escapeHtml(String(targetId))}')">
-              ✕ Отозвать
-            </button>
-          </div>
-        `;
-      }).join('');
+  if (!isUserAdmin(currentUserId) || !adminState) return;
+  const { tariff, ownerId, contactIds, subscriptions } = adminState;
+  const owner = viewer.role === 'owner';
+  document.getElementById('admin-role-controls')?.classList.toggle('hidden', !owner);
+  const adminLabel = document.getElementById('current-admin-status');
+  if (adminLabel) adminLabel.textContent = owner ? 'Владелец' : 'Администратор';
+  for (const [id, value] of [['cfg-cores-price', tariff.coresPrice], ['cfg-rnd-price', tariff.rndPrice], ['cfg-rent-days', tariff.rentDays]]) {
+    const input = document.getElementById(id);
+    if (input) {
+      if (input.value === '' || !owner || !tariffEditing) input.value = value;
+      input.disabled = !owner;
     }
+  }
+  document.getElementById('save-admin-tariff')?.classList.toggle('hidden', !owner);
 
-    storesContainer.innerHTML = html;
+  const admins = document.getElementById('admins-list-container');
+  if (admins) {
+    admins.innerHTML = contactIds.map(id => `
+      <div class="admin-user-pill">
+        <span class="admin-user-name">id${id}${id === ownerId ? ' · владелец' : ''}</span>
+        ${owner && id !== ownerId ? `<button type="button" class="remove-admin-btn" onclick="removeAdminUser(${id})">✕</button>` : ''}
+      </div>`).join('');
   }
 
-  // 4. Модерация знамений Алтаря Бездны
+  const count = document.getElementById('active-stores-count');
+  if (count) count.textContent = subscriptions.length;
+  const stores = document.getElementById('active-stores-list');
+  if (stores) {
+    stores.innerHTML = subscriptions.map(({userId, expiresAt}) => `
+      <div class="store-row-card">
+        <div class="store-row-info">
+          <b class="store-row-nick">🏪 id${userId}</b>
+          <span class="store-row-time">${expiresAt === null ? 'Бессрочно' : 'До ' + new Date(expiresAt).toLocaleDateString()}</span>
+        </div>
+        ${expiresAt === null ? '' : `<button type="button" class="pixel-btn sm-btn reject-btn" onclick="revokeStorefront(${userId})">✕ Отозвать</button>`}
+      </div>`).join('');
+  }
   renderProposals();
   updateProposalsBadge();
 }
 
-function addAdminUser() {
+let tariffEditing = false;
+
+function editTariff() {
+  tariffEditing = true;
+}
+
+async function updateAdmin(operation, body, successMessage) {
+  if (!isUserAdmin(currentUserId) || adminWriting) return false;
+  adminWriting = true;
+  adminRequest++;
+  const actor = viewer.userId;
+  try {
+    const data = await marketClient.apiRequest('/api/admin/' + operation, { method: 'POST', body });
+    if (viewer.userId === actor && isUserAdmin(currentUserId)) {
+      if (operation === 'expired') {
+        await refreshAdminPanel();
+      } else {
+        adminRequest++;
+        adminState = data;
+        oracleProposals = data.proposals;
+        renderAdminPanel();
+      }
+    }
+    if (operation === 'oracle') await refreshOracle();
+    else await syncRemoteSubscriptions();
+    playRetroSound('success');
+    showToast(successMessage, '✅');
+    return true;
+  } catch (error) {
+    showToast(error.message, '⚠️');
+    if ([401, 403].includes(error.status)) void refreshViewer();
+    return false;
+  } finally {
+    adminWriting = false;
+  }
+}
+
+async function saveAdminSettings() {
+  const price = id => Number(document.getElementById(id)?.value);
+  if (await updateAdmin('tariff', {
+    coresPrice: price('cfg-cores-price'),
+    rndPrice: price('cfg-rnd-price'),
+    rentDays: price('cfg-rent-days')
+  }, 'Тариф аренды сохранён.')) {
+    tariffEditing = false;
+    renderAdminPanel();
+  }
+}
+
+function parseVkProfileId(raw) {
+  const match = raw.trim().match(/^(?:(?:https?:\/\/)?(?:m\.)?vk\.(?:ru|com)\/id|@?id|@?)([1-9][0-9]*)\/?$/i);
+  const id = match ? Number(match[1]) : 0;
+  return Number.isSafeInteger(id) ? id : 0;
+}
+
+async function addAdminUser() {
   const input = document.getElementById('new-admin-input');
-  let raw = input ? input.value.trim() : '';
-
-  if (!raw) {
-    showToast('Введите ID или ссылку VK!', '⚠️');
-    return;
-  }
-
-  let clean = raw.replace(/^https?:\/\//i, '').replace(/^vk\.com\//i, '').replace(/^@/, '').trim();
-  if (clean.toLowerCase().startsWith('id') && /^\d+$/.test(clean.slice(2))) {
-    clean = clean.slice(2);
-  }
-
-  const list = loadAdminUsers();
-  if (list.includes(clean) || (Number(clean) && list.includes(Number(clean)))) {
-    showToast('Этот пользователь уже является администратором!', 'ℹ️');
-    return;
-  }
-
-  const finalVal = (/^\d+$/.test(clean)) ? Number(clean) : clean;
-  list.push(finalVal);
-  saveAdminUsers(list);
-
-  if (input) input.value = '';
-  playRetroSound('success');
-  renderAdminPanel();
-  showToast(`Администратор ${clean} успешно добавлен!`, '👑');
+  const userId = parseVkProfileId(input?.value || '');
+  if (!userId) return showToast('Укажите числовой VK-ID или ссылку с /id.', '⚠️');
+  if (await updateAdmin('roles', { userId, enabled: true }, 'Доступ администратора выдан.') && input) input.value = '';
 }
 
-function removeAdminUser(target) {
-  if (Number(target) === SUPER_ADMIN_ID || String(target) === String(SUPER_ADMIN_ID)) {
-    showToast('Нельзя удалить главного администратора!', '⛔');
-    return;
-  }
-
-  let list = loadAdminUsers();
-  list = list.filter(item => String(item) !== String(target));
-  saveAdminUsers(list);
-
-  playRetroSound('click');
-  renderAdminPanel();
-  showToast(`Администратор ${target} удален.`, '🗑️');
+function removeAdminUser(userId) {
+  return updateAdmin('roles', { userId, enabled: false }, 'Доступ администратора отозван.');
 }
 
-function grantManualStorefront() {
-  const userInput = document.getElementById('manual-store-user');
-  let target = userInput ? userInput.value.trim() : '';
-
-  if (!target) {
-    showToast('Укажите ник или ID игрока!', '⚠️');
-    return;
+async function changeStorefront(action, userId) {
+  if (!isUserAdmin(currentUserId) || adminWriting) return false;
+  const key = `dhatelle_storefront_request_${viewer.userId}_${action}_${userId}`;
+  let requestId = pendingStorefrontActions.get(key);
+  try { requestId ||= sessionStorage.getItem(key); } catch (error) {}
+  requestId ||= crypto.randomUUID();
+  pendingStorefrontActions.set(key, requestId);
+  try { sessionStorage.setItem(key, requestId); } catch (error) {}
+  const success = await updateAdmin('storefronts', { userId, action, requestId },
+    action === 'grant' ? 'Лавка выдана или продлена.' : 'Лавка отозвана.');
+  if (success) {
+    pendingStorefrontActions.delete(key);
+    try { sessionStorage.removeItem(key); } catch (error) {}
   }
-
-  const settings = loadAdminSettings();
-  let clean = target.replace(/^@/, '').trim();
-  const isNumeric = /^\d+$/.test(clean);
-
-  const durationMs = settings.rentDays * 24 * 60 * 60 * 1000;
-  const subs = loadSubscriptions();
-
-  const idx = subs.findIndex(s => 
-    (isNumeric && Number(s.userId) === Number(clean)) || 
-    (s.userNick && s.userNick.toLowerCase() === clean.toLowerCase())
-  );
-
-  const newExpiresAt = Date.now() + durationMs;
-  if (idx >= 0) {
-    subs[idx].expiresAt = (subs[idx].expiresAt > Date.now() ? subs[idx].expiresAt : Date.now()) + durationMs;
-  } else {
-    subs.push({
-      userId: isNumeric ? Number(clean) : 0,
-      userNick: clean,
-      expiresAt: newExpiresAt,
-      lastPayment: Date.now(),
-      grantedBy: 'manual_admin'
-    });
-  }
-
-  saveSubscriptions(subs);
-  if (userInput) userInput.value = '';
-
-  playRetroSound('success');
-  renderAdminPanel();
-  renderMarketList();
-  showToast(`Лавка для ${clean} успешно активирована на ${settings.rentDays} дн.!`, '👑');
+  return success;
 }
 
-function revokeStorefront(target) {
-  playRetroSound('click');
-  let subs = loadSubscriptions();
-  const clean = String(target).toLowerCase().replace('@', '');
+async function grantManualStorefront() {
+  const input = document.getElementById('manual-store-user');
+  const userId = parseVkProfileId(input?.value || '');
+  if (!userId) return showToast('Укажите числовой VK-ID или ссылку с /id.', '⚠️');
+  if (await changeStorefront('grant', userId) && input) input.value = '';
+}
 
-  subs = subs.filter(s => {
-    const sUid = String(s.userId || '').toLowerCase();
-    const sNick = String(s.userNick || '').toLowerCase();
-    return sUid !== clean && sNick !== clean;
-  });
-
-  saveSubscriptions(subs);
-  renderAdminPanel();
-  renderMarketList();
-  updateMarketStoreActionButton();
-  showToast(`Лавка игрока ${target} отозвана.`, '🗑️');
+function revokeStorefront(userId) {
+  return changeStorefront('revoke', userId);
 }
 
 async function syncSubscriptionsNow() {
-  playRetroSound('click');
-  showToast('Синхронизация подписок с сервером...', '⏳');
-  await syncRemoteSubscriptions();
-  renderAdminPanel();
-  renderMarketList();
-  updateMarketStoreActionButton();
-  showToast('Лавки успешно синхронизированы!', '✅');
+  const saved = await syncRemoteSubscriptions();
+  await refreshAdminPanel();
+  showToast(saved ? 'Лавки обновлены.' : 'Не удалось обновить лавки.', saved ? '✅' : '⚠️');
 }
 
 function cleanExpiredSubscriptions() {
-  playRetroSound('click');
-  const subs = loadSubscriptions();
-  const now = Date.now();
-  const initialCount = subs.length;
-  const activeSubs = subs.filter(s => s.expiresAt > now || Number(s.userId) === SUPER_ADMIN_ID);
-  saveSubscriptions(activeSubs);
-  renderAdminPanel();
-  renderMarketList();
-  updateMarketStoreActionButton();
-  const removed = initialCount - activeSubs.length;
-  showToast(`Очищено просроченных лавок: ${removed}`, '🧹');
+  return updateAdmin('expired', {}, 'Истёкшие лавки очищены.');
 }
 
 function exportFullDataBackup() {
-  playRetroSound('click');
+  if (!isUserAdmin(currentUserId) || !adminState) return;
   const backup = {
     exportDate: new Date().toISOString(),
-    version: '2.3',
     marketItems: loadMarketItems(),
-    subscriptions: loadSubscriptions(),
-    adminSettings: loadAdminSettings(),
-    adminUsers: loadAdminUsers()
+    subscriptions: adminState.subscriptions,
+    adminSettings: adminState.tariff,
+    adminUsers: adminState.contactIds
   };
   const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(backup, null, 2));
-  const a = document.createElement('a');
-  a.setAttribute('href', dataStr);
-  a.setAttribute('download', `dhatelle_backup_${Date.now()}.json`);
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showToast('Резервная копия (JSON) скачана!', '💾');
+  const link = document.createElement('a');
+  link.setAttribute('href', dataStr);
+  link.setAttribute('download', `dhatelle_export_${Date.now()}.json`);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  showToast('Снимок данных скачан. Проверьте копию SQLite для восстановления базы.', '💾');
 }
 
 function triggerImportBackup() {
-  playRetroSound('click');
-  const input = document.getElementById('backup-file-input');
-  if (input) input.click();
+  document.getElementById('backup-file-input')?.click();
 }
 
 function handleBackupFile(event) {
-  const file = event.target.files && event.target.files[0];
+  const file = event.target.files?.[0];
   if (!file) return;
-
   const reader = new FileReader();
-  reader.onload = function(e) {
+  reader.onload = () => {
     try {
-      const data = JSON.parse(e.target.result);
-      if (Array.isArray(data.marketItems)) {
-        localStorage.setItem('dhatelle_market_items', JSON.stringify(data.marketItems));
-        updateLegacyMarketButton();
-      }
-      if (Array.isArray(data.subscriptions)) {
-        saveSubscriptions(data.subscriptions);
-      }
-      if (data.adminSettings) {
-        localStorage.setItem('dhatelle_admin_settings', JSON.stringify(data.adminSettings));
-      }
-      if (Array.isArray(data.adminUsers)) {
-        saveAdminUsers(data.adminUsers);
-      }
-      playRetroSound('success');
-      renderAdminPanel();
-      renderMarketList();
-      updateMarketStoreActionButton();
-      showToast('Настройки восстановлены. Сохранённые лоты доступны для переноса на рынок.', '✅');
-    } catch (err) {
-      showToast('Ошибка чтения файла бэкапа (неверный JSON)', '⚠️');
+      const data = JSON.parse(reader.result);
+      if (!Array.isArray(data.marketItems)) throw new Error();
+      localStorage.setItem('dhatelle_market_items', JSON.stringify(data.marketItems));
+      updateLegacyMarketButton();
+      showToast('Сохранённые лоты доступны для переноса на рынок.', '✅');
+    } catch (error) {
+      showToast('Не удалось прочитать список лотов.', '⚠️');
     }
   };
   reader.readAsText(file);
@@ -1304,28 +1168,23 @@ function handleBackupFile(event) {
 }
 
 function clearPendingProposals() {
-  playRetroSound('click');
   if (confirm('Очистить все предложенные знамения на модерации?')) {
-    oracleProposals = [];
-    saveOracleProposals();
-    renderProposals();
-    updateProposalsBadge();
-    showToast('Очередь знамений очищена.', '🔮');
+    return updateAdmin('oracle', { action: 'clear' }, 'Очередь знамений очищена.');
   }
 }
 
 async function clearMarketData() {
   playRetroSound('click');
-  if (confirm('Вы уверены, что хотите удалить ВСЕ лоты с рынка?')) {
+  if (isUserAdmin(currentUserId) && confirm('Вы уверены, что хотите удалить все лоты с рынка?')) {
     try {
       applyMarketSnapshot(await marketClient.clear());
       showToast('Все лоты с рынка удалены.', '🗑️');
     } catch (error) {
       showToast(error.message, '⚠️');
+      if ([401, 403].includes(error.status)) void refreshViewer();
     }
   }
 }
-
 
 // ============================================================
 // 35+ ALTAR ORACLE PROPHECIES (ПЕЧЕНЬКИ С ПРЕДСКАЗАНИЯМИ)
@@ -1367,24 +1226,18 @@ const defaultOracleMessages = [
   '🖤 Око Бездны подмигивает: "Ты красавчик, и броня твоя сияет круче солнца."'
 ];
 
-function loadOracleMessages() {
-  try {
-    const saved = localStorage.getItem('dhatelle_oracle_messages');
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    }
-  } catch (e) {}
-  return [...defaultOracleMessages];
-}
+let oracleMessages = [...defaultOracleMessages];
+let oracleRequest = 0;
 
-function saveOracleMessages() {
+async function refreshOracle() {
+  const sequence = ++oracleRequest;
   try {
-    localStorage.setItem('dhatelle_oracle_messages', JSON.stringify(oracleMessages));
-  } catch (e) {}
+    const { phrases } = await marketClient.apiRequest('/api/oracle');
+    if (sequence !== oracleRequest) return;
+    oracleMessages = [...new Set([...defaultOracleMessages, ...phrases])];
+    renderProposals();
+  } catch (error) {}
 }
-
-let oracleMessages = loadOracleMessages();
 
 function triggerAltarRitual() {
   playRetroSound('dark');
@@ -1403,24 +1256,7 @@ function triggerAltarRitual() {
 // SUGGESTIONS & PROPOSALS (ПРЕДЛОЖИТЬ СВОЁ ЗНАМЕНИЕ)
 // ============================================================
 
-function loadOracleProposals() {
-  try {
-    const saved = localStorage.getItem('dhatelle_oracle_proposals');
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch (e) {}
-  return [];
-}
-
-function saveOracleProposals() {
-  try {
-    localStorage.setItem('dhatelle_oracle_proposals', JSON.stringify(oracleProposals));
-  } catch (e) {}
-}
-
-let oracleProposals = loadOracleProposals();
+let oracleProposals = [];
 
 function openSuggestModal() {
   playRetroSound('click');
@@ -1441,36 +1277,30 @@ function closeSuggestModal() {
   document.getElementById('suggest-modal')?.classList.add('hidden');
 }
 
-function submitOracleProposal() {
+let proposing = false;
+
+async function submitOracleProposal() {
+  if (proposing) return;
   const authorInput = document.getElementById('suggest-author');
   const textInput = document.getElementById('suggest-text');
-  const author = authorInput ? authorInput.value.trim() : 'Аноним Бездны';
-  const text = textInput ? textInput.value.trim() : '';
-
-  if (!text || text.length < 8) {
-    playRetroSound('click');
-    showToast('Напишите текст знамения (от 8 символов)!', '⚠️');
+  const author = authorInput?.value.trim() || currentUserName;
+  const text = textInput?.value.trim() || '';
+  if (text.length < 8 || text.length > 500) {
+    showToast('Напишите текст знамения от 8 до 500 символов.', '⚠️');
     textInput?.focus();
     return;
   }
-
-  playRetroSound('success');
-
-  const newProposal = {
-    id: Date.now(),
-    author: author || 'Бездна всегда рядом',
-    text: text,
-    date: 'Только что'
-  };
-
-  oracleProposals.unshift(newProposal);
-  saveOracleProposals();
-
-  closeSuggestModal();
-  renderProposals();
-  updateProposalsBadge();
-
-  showToast('Предложение отправлено создателю и ВОС! 📜', '✨');
+  proposing = true;
+  try {
+    await marketClient.apiRequest('/api/oracle', { method: 'POST', body: { author, text } });
+    closeSuggestModal();
+    showToast('Предложение отправлено на модерацию.', '✨');
+    if (isUserAdmin(currentUserId)) await refreshAdminPanel();
+  } catch (error) {
+    showToast(error.message, '⚠️');
+  } finally {
+    proposing = false;
+  }
 }
 
 // ============================================================
@@ -1521,15 +1351,11 @@ function initVkAuth() {
 }
 
 function fallbackDefaultAuth() {
-  const host = window.location.hostname;
-  if (host === 'localhost' || host === '127.0.0.1') {
-    applyUserIdentity(208825850, 'geek_mann');
-  } else {
-    applyUserIdentity(0, 'Гость');
-  }
+  applyUserIdentity(0, 'Гость');
 }
 
 function applyUserIdentity(userId, userName) {
+  if (viewer.userId && viewer.userId !== Number(userId)) return;
   currentUserId = Number(userId);
   currentUserName = userName;
 
@@ -1553,7 +1379,6 @@ function applyUserIdentity(userId, userName) {
     }
   }
 
-  checkOfficerAccess();
   checkAdminAccess();
   renderMarketList();
   updateLegacyMarketButton();
@@ -1605,34 +1430,12 @@ function renderProposals() {
   `).join('');
 }
 
-function acceptProposal(propId) {
-  playRetroSound('success');
-  const found = oracleProposals.find(p => p.id === propId);
-  if (!found) return;
-
-  // Добавляем текст знамения в пул предсказаний Алтаря
-  if (!oracleMessages.includes(found.text)) {
-    oracleMessages.push(found.text);
-    saveOracleMessages();
-  }
-
-  // Удаляем из списка предложений
-  oracleProposals = oracleProposals.filter(p => p.id !== propId);
-  saveOracleProposals();
-
-  renderProposals();
-  updateProposalsBadge();
-  showToast('Знамение принято и добавлено в Алтарь Бездны! 🔮', '✨');
+function acceptProposal(proposalId) {
+  return updateAdmin('oracle', { action: 'accepted', proposalId }, 'Знамение добавлено в Алтарь.');
 }
 
-function rejectProposal(propId) {
-  playRetroSound('click');
-  oracleProposals = oracleProposals.filter(p => p.id !== propId);
-  saveOracleProposals();
-
-  renderProposals();
-  updateProposalsBadge();
-  showToast('Предложение отклонено.', '🗑️');
+function rejectProposal(proposalId) {
+  return updateAdmin('oracle', { action: 'rejected', proposalId }, 'Предложение отклонено.');
 }
 
 function updateProposalsBadge() {
@@ -1640,7 +1443,7 @@ function updateProposalsBadge() {
   if (!badge) return;
   const count = oracleProposals.length;
   badge.textContent = count;
-  const hasAccess = isUserAdmin(currentUserId) || isUserOfficer;
+  const hasAccess = isUserAdmin(currentUserId);
   if (count > 0 && hasAccess) {
     badge.classList.remove('hidden');
   } else {
@@ -1648,9 +1451,7 @@ function updateProposalsBadge() {
   }
 }
 
-function checkOfficerAccess() {
-  updateProposalsBadge();
-}
+
 
 // ============================================================
 // TOAST NOTIFICATIONS & UTILS
@@ -1698,27 +1499,21 @@ document.addEventListener('DOMContentLoaded', () => {
   checkAdminAccess();
   renderUserOrders();
   syncRemoteSubscriptions();
-  syncRemoteAdminConfig();
+  refreshViewer();
+  refreshOracle();
   updateMarketStoreActionButton();
   document.getElementById('market-list')?.addEventListener('click', handleMarketAction);
   document.getElementById('storefront-list')?.addEventListener('click', handleMarketAction);
   refreshMarket();
   setInterval(() => {
-    if (!document.hidden) refreshMarket();
+    if (!document.hidden) refreshAppData();
   }, 30000);
-  window.addEventListener('focus', refreshMarket);
+  window.addEventListener('focus', refreshAppData);
 });
 
-async function syncRemoteSubscriptions() {
-  try {
-    const res = await fetch('store_subscriptions.json?t=' + Date.now());
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        localStorage.setItem('dhatelle_store_subscriptions', JSON.stringify(data));
-        renderMarketList();
-        updateMarketStoreActionButton();
-      }
-    }
-  } catch (e) {}
+function refreshAppData() {
+  void refreshMarket();
+  void syncRemoteSubscriptions();
+  void refreshViewer();
+  void refreshOracle();
 }

@@ -35,7 +35,7 @@ class TestIntegratedCommands(unittest.IsolatedAsyncioTestCase):
             get_user_name=AsyncMock(return_value=("Имя", "Фамилия")), result_deliveries_in_progress=set(),
             CLAN_SETTINGS_STORE=str(self.data / "settings.json"), CLAN_MEMBERS_STORE=str(self.data / "members.json"),
             PROFILE_STORE=str(self.data / "profiles.json"), WISH_STORE=str(self.data / "wishes.json"),
-            ORDER_STORE=str(self.data / "orders.json"), SUBSCRIPTIONS_STORE=str(self.data / "subs.json"),
+            ORDER_STORE=str(self.data / "orders.json"),
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -183,14 +183,13 @@ class TestIntegratedCommands(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.messages.send.await_args.kwargs["attachment"], "photo77_456")
         self.assertTrue(bot.load_order_records()[order_id]["result_sent"])
 
-    async def test_payment_accepts_sdk_datetime_and_rejects_replay(self):
+    async def test_forwarded_receipt_does_not_activate_a_storefront(self):
         log = self.forward("Вы успешно передали 27000 ядер игроку [id208825850|Получатель].", date=datetime.now(timezone.utc))
         message = self.message(peer=42, forwards=[log])
         await bot.order_handler(message)
-        self.assertIn("успешно активирована", message.answer.await_args.args[0])
-        self.assertTrue(self.settings["store_subscriptions"]["42"]["expires_at"] > time.time())
-        await bot.order_handler(message)
-        self.assertIn("уже был активирован", message.answer.await_args.args[0])
+        self.assertNotIn("активирована", message.answer.await_args.args[0])
+        self.assertNotIn("store_subscriptions", self.settings)
+        self.assertNotIn("used_tor_logs", self.settings)
 
 
 if __name__ == "__main__":

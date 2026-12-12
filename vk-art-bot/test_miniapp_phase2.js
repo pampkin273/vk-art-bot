@@ -3,7 +3,7 @@
  * Tests:
  * 1. Multi-lot builder fixes (BUG-05, BUG-06, BUG-07)
  * 2. Storefront subscription access & market prioritization
- * 3. ToR payment log parsing & anti-replay verification
+ * 3. Server-backed storefront access and administration
  * 4. Admin panel access control, tariff configuration & manual grant/revoke
  */
 
@@ -202,8 +202,61 @@ const mockElements = {
   'altar-clicks-count': new MockElement('altar-clicks-count')
 };
 
+const ownerId = 208825850;
+const tariff = { coresPrice: 27000, rndPrice: 1000, rentDays: 30 };
+const contacts = [ownerId];
+const subscriptions = [{ userId: ownerId, expiresAt: null }];
+const proposals = [];
+const phrases = [];
+const adminCalls = [];
+const processedStorefrontRequests = new Set();
+let signedUser = ownerId;
+let loseStorefrontReply = false;
+
+function mockApi(path, { method = 'GET', body } = {}) {
+  const role = signedUser === ownerId ? 'owner' : contacts.includes(signedUser) ? 'admin' : 'player';
+  if (path === '/api/viewer') return { userId: signedUser, role };
+  if (path === '/api/oracle') {
+    if (method === 'POST') {
+      proposals.push({ id: proposals.length + 1, date: 'Сегодня', ...body });
+      return { ok: true };
+    }
+    return { phrases: [...phrases] };
+  }
+  if (path.startsWith('/api/admin/')) {
+    if (role === 'player') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    adminCalls.push({ path, body });
+    if (path.endsWith('/roles') && body.userId !== ownerId) {
+      if (body.enabled) contacts.push(body.userId);
+      else contacts.splice(contacts.indexOf(body.userId), 1);
+    }
+    if (path.endsWith('/storefronts') && !processedStorefrontRequests.has(body.requestId)) {
+      processedStorefrontRequests.add(body.requestId);
+      const index = subscriptions.findIndex(sub => sub.userId === body.userId);
+      if (body.action === 'grant') subscriptions.push({ userId: body.userId, expiresAt: Date.now() + 86400000 });
+      else if (index >= 0) subscriptions.splice(index, 1);
+      if (loseStorefrontReply) {
+        loseStorefrontReply = false;
+        throw new Error('Ответ потерян');
+      }
+    }
+    if (path.endsWith('/oracle')) {
+      const index = proposals.findIndex(item => item.id === body.proposalId);
+      if (body.action === 'accepted') phrases.push(proposals[index].text);
+      proposals.splice(index, 1);
+    }
+    if (path.endsWith('/expired')) return { removed: 1 };
+  }
+  const state = { tariff, contactIds: [...contacts], subscriptions: subscriptions.map(sub => ({ ...sub })) };
+  if (path === '/api/storefronts') return state;
+  return { ...state, ownerId, proposals: [...proposals] };
+}
+
+
 const context = {
   MarketClient: class {
+    get userId() { return signedUser; }
+    async apiRequest(path, options) { return mockApi(path, options); }
     async publish(seller, lots) {
       return { revision: 1, items: lots.map((lot, index) => ({ ...lot, id: index + 1, seller, sellerId: 0 })) };
     }
@@ -235,6 +288,8 @@ const context = {
     addEventListener: () => {}
   },
   localStorage: mockLocalStorage,
+  sessionStorage: mockLocalStorage,
+  crypto: require('node:crypto').webcrypto,
   setTimeout: (fn) => fn(),
   clearTimeout: () => {},
   console: console
@@ -309,19 +364,9 @@ assert(
 // ==========================================
 console.log('\n--- TEST SUITE 2: Storefront Subscription & Access ---');
 
-// Test 2.1: geek_mann is always subscribed (Super Admin)
-assert(
-  'geek_mann / 208825850 has perpetual active storefront subscription',
-  evalIn('hasStorefrontSubscription(208825850)') === true &&
-  evalIn('hasStorefrontSubscription("geek_mann")') === true &&
-  evalIn('hasStorefrontSubscription("Ярость всегда рядом")') === true
-);
-
-// Test 2.2: Random player is not subscribed by default
-assert(
-  'Random player without subscription returns false',
-  evalIn('hasStorefrontSubscription("random_player_999")') === false
-);
+await evalIn('syncRemoteSubscriptions()');
+assert('Owner subscription comes from server', evalIn('hasStorefrontSubscription(208825850)'));
+assert('Nickname alone does not grant a storefront', !evalIn('hasStorefrontSubscription("geek_mann")'));
 
 // Test 2.3: openMyStorefront behavior for unsubscribed user
 evalIn('applyUserIdentity(99999999, "unsub_player");');
@@ -343,25 +388,11 @@ assert(
 // ==========================================
 console.log('\n--- TEST SUITE 3: Storefront Subscription Storage ---');
 
-// Note: ToR payment log parsing and verification is now securely handled on the bot server (bot.py).
-// Here we verify client-side storefront subscription loading and active state detection.
-evalIn(`
-  applyUserIdentity(12345678, "test_payer");
-  const currentSubs = loadSubscriptions();
-  currentSubs.push({
-    userId: 12345678,
-    userNick: 'test_payer',
-    expiresAt: Date.now() + 30 * 86400 * 1000,
-    lastPayment: Date.now()
-  });
-  saveSubscriptions(currentSubs);
-`);
-
-assert(
-  'hasStorefrontSubscription recognizes active subscription for test_payer',
-  evalIn('hasStorefrontSubscription(12345678)') === true &&
-  evalIn('hasStorefrontSubscription("test_payer")') === true
-);
+localStorageData.dhatelle_store_subscriptions = JSON.stringify([{ userId: 12345678, expiresAt: null }]);
+assert('A local subscription is ignored', !evalIn('hasStorefrontSubscription(12345678)'));
+subscriptions.push({ userId: 12345678, expiresAt: Date.now() + 86400000 });
+await evalIn('syncRemoteSubscriptions()');
+assert('A server subscription is applied', evalIn('hasStorefrontSubscription(12345678)'));
 
 // ==========================================
 // TEST SUITE 4: MARKET PRIORITIZATION
@@ -372,7 +403,8 @@ console.log('\n--- TEST SUITE 4: Market VIP Prioritization ---');
 evalIn(`
 marketItems = [
   {
-    id: 1,
+    id: 3,
+    sellerId: 888,
     title: 'Обычный Меч Новичка',
     category: 'weapon',
     seller: 'random_player_unsub',
@@ -382,6 +414,7 @@ marketItems = [
   },
   {
     id: 2,
+    sellerId: 12345678,
     title: 'Катана Тьмы +15 VIP',
     category: 'weapon',
     seller: 'test_payer',
@@ -406,7 +439,7 @@ assert(
 
 // Card markup checks
 const vipCard = evalIn('renderItemCard(marketItems.find(i => i.id === 2), false)');
-const regCard = evalIn('renderItemCard(marketItems.find(i => i.id === 1), false)');
+const regCard = evalIn('renderItemCard(marketItems.find(i => i.id === 3), false)');
 
 assert(
   'VIP lot card contains 🔥 В ЛАВКЕ badge and 🏪 В лавку button',
@@ -423,46 +456,29 @@ assert(
 // ==========================================
 console.log('\n--- TEST SUITE 5: Admin Panel & Settings ---');
 
-// Test 5.1: Super Admin check
-assert(
-  'geek_mann (208825850) is Super Admin',
-  evalIn('isUserAdmin(208825850)') === true
-);
+signedUser = 99999999;
+localStorageData.dhatelle_admin_users = JSON.stringify([signedUser]);
+await evalIn('refreshViewer()');
+assert('Local admin permissions cannot open the panel', !evalIn('isUserAdmin(99999999)'));
+assert('Mutation is blocked in the UI for a regular player', !await evalIn('changeStorefront("grant", 555)'));
 
-// Test 5.2: Regular user is not admin
-assert(
-  'Random user is not admin',
-  evalIn('isUserAdmin(99999999)') === false
-);
+signedUser = ownerId;
+await evalIn('refreshViewer()');
+assert('Owner role comes from verified server response', evalIn('isUserAdmin(208825850)'));
+mockElements['new-admin-input'].value = 'https://vk.ru/id777888';
+await evalIn('addAdminUser();');
+assert('Admin grant is sent to the server by VK ID', contacts.includes(777888));
 
-// Test 5.3: Add admin user
-mockElements['new-admin-input'].value = 'https://vk.com/id777888';
-evalIn('addAdminUser();');
-assert(
-  'addAdminUser parsed vk.com/id777888 and added 777888 to admins',
-  evalIn('isUserAdmin(777888)') === true
-);
-
-// Test 5.4: Cannot remove root admin
-evalIn('removeAdminUser(208825850);');
-assert(
-  'Super Admin 208825850 cannot be removed from admin list',
-  evalIn('isUserAdmin(208825850)') === true
-);
-
-// Test 5.5: Manual storefront grant & revoke
-mockElements['manual-store-user'].value = 'lucky_winner';
-evalIn('grantManualStorefront();');
-assert(
-  'grantManualStorefront activated storefront for lucky_winner',
-  evalIn('hasStorefrontSubscription("lucky_winner")') === true
-);
-
-evalIn('revokeStorefront("lucky_winner");');
-assert(
-  'revokeStorefront successfully deactivated storefront for lucky_winner',
-  evalIn('hasStorefrontSubscription("lucky_winner")') === false
-);
+mockElements['manual-store-user'].value = '@id555';
+loseStorefrontReply = true;
+await evalIn('grantManualStorefront();');
+assert('Lost confirmation preserves the form', mockElements['manual-store-user'].value === '@id555');
+await evalIn('grantManualStorefront();');
+const grants = adminCalls.filter(call => call.path.endsWith('/storefronts'));
+assert('Retry uses the same server request identifier', grants[0].body.requestId === grants[1].body.requestId);
+assert('Server confirmation refreshes the storefront', evalIn('hasStorefrontSubscription(555)'));
+await evalIn('revokeStorefront(555);');
+assert('Revocation refreshes the shared storefront view', !evalIn('hasStorefrontSubscription(555)'));
 
 // ==========================================
 // TEST SUITE 6: USER ORDERS & DYNAMIC MARKET BUTTON & ADMIN ACTIONS
@@ -491,6 +507,7 @@ assert(
 // Unsubscribed user:
 evalIn(`
   currentUserId = 1234567;
+  viewer = {userId: 1234567, role: 'player'};
   currentUserName = 'UnsubscribedPlayer';
   updateMarketStoreActionButton();
 `);
@@ -501,6 +518,7 @@ assert(
 );
 
 // Subscribed user:
+await evalIn('refreshViewer()');
 evalIn(`
   currentUserId = 208825850;
   currentUserName = 'geek_mann';
@@ -512,75 +530,28 @@ assert(
   btnHtml.includes('МОЯ ЛАВКА') && !btnHtml.includes('Аренда лавки')
 );
 
-// Test 6.3: Clean Expired Subscriptions
-evalIn(`
-  const testSubs = [
-    { userId: 208825850, userNick: 'geek_mann', expiresAt: 253402300799000 },
-    { userId: 111111, userNick: 'OldPlayer', expiresAt: Date.now() - 100000 },
-    { userId: 222222, userNick: 'FreshPlayer', expiresAt: Date.now() + 1000000 }
-  ];
-  saveSubscriptions(testSubs);
-  cleanExpiredSubscriptions();
-`);
-const cleanedSubs = evalIn('loadSubscriptions()');
-assert(
-  'cleanExpiredSubscriptions removed expired OldPlayer while keeping geek_mann and FreshPlayer',
-  cleanedSubs.length === 2 && cleanedSubs.some(s => s.userId === 208825850) && cleanedSubs.some(s => s.userId === 222222)
-);
+await evalIn('cleanExpiredSubscriptions()');
+assert('Expired cleanup is performed by the server', adminCalls.at(-1).path.endsWith('/expired'));
 
 // ==========================================
 // TEST SUITE 7: ALTAR PROPOSALS IN ADMIN TAB
 // ==========================================
 console.log('\n--- TEST SUITE 7: Altar Proposals in Admin Tab ---');
 
-// Test 7.1: Submit proposal
 mockElements['suggest-author'].value = 'Тазир';
 mockElements['suggest-text'].value = 'Знамение: удача ждет того, кто не боится Бездны!';
-evalIn(`
-  oracleProposals = [];
-  submitOracleProposal();
-`);
-const pendingProps = evalIn('oracleProposals');
-assert(
-  'submitOracleProposal adds proposal to queue',
-  pendingProps.length === 1 && pendingProps[0].author === 'Тазир'
-);
-
-// Test 7.2: Proposal badge and Admin Tab rendering
-evalIn(`
-  currentUserId = 208825850;
-  renderAdminPanel();
-`);
-const badgeEl = mockElements['admin-proposals-badge'];
-const propContainerHtml = mockElements['proposals-container'].innerHTML;
-assert(
-  'Admin proposals badge shows count and container renders proposal card',
-  badgeEl.textContent === '1' && !badgeEl.classList.contains('hidden') && propContainerHtml.includes('Тазир')
-);
-
-// Test 7.3: Accept proposal
-const propId = pendingProps[0].id;
-const initialOracleCount = evalIn('oracleMessages.length');
-evalIn(`acceptProposal(${propId});`);
-const remainingProps = evalIn('oracleProposals');
-const newOracleCount = evalIn('oracleMessages.length');
-const oracleContainsText = evalIn('oracleMessages.includes("Знамение: удача ждет того, кто не боится Бездны!")');
-assert(
-  'acceptProposal removes proposal from queue and adds text to oracleMessages pool',
-  remainingProps.length === 0 && newOracleCount === initialOracleCount + 1 && oracleContainsText
-);
-
-// Test 7.4: Reject proposal
-evalIn(`
-  oracleProposals = [{ id: 999, author: 'Спамер', text: 'Спам-предсказание', date: '26.10' }];
-  renderAdminPanel();
-  rejectProposal(999);
-`);
-const rejectedRemaining = evalIn('oracleProposals');
-assert(
-  'rejectProposal removes proposal without adding to oracleMessages',
-  rejectedRemaining.length === 0 && !evalIn('oracleMessages.includes("Спам-предсказание")')
-);
+await evalIn('submitOracleProposal()');
+assert('Proposal is submitted to the server', proposals.length === 1 && proposals[0].author === 'Тазир');
+const badge = mockElements['admin-proposals-badge'];
+assert('Confirmed queue renders in the admin panel', badge.textContent === '1' && !badge.classList.contains('hidden'));
+const propId = proposals[0].id;
+await evalIn('acceptProposal(' + propId + ')');
+assert('Approval updates the queue and phrases from the server',
+  evalIn('oracleProposals.length') === 0 && evalIn('oracleMessages').includes(phrases[0]));
+mockElements['suggest-text'].value = 'Новая неподходящая фраза';
+await evalIn('submitOracleProposal()');
+await evalIn('rejectProposal(' + proposals[0].id + ')');
+assert('Rejected phrase stays out of the public Altar', evalIn('oracleProposals.length') === 0 && phrases.length === 1);
 
 // ==========================================
 // SUMMARY

@@ -195,7 +195,8 @@ test('own lots and storefront use VK ID when sellers have identical names', () =
   app.eval(`applyMarketSnapshot({revision: 2, items: [
     {id: 1, sellerId: 101, seller: 'Продавец', category: 'weapon', title: 'Свой'},
     {id: 2, sellerId: 102, seller: 'Продавец', category: 'weapon', title: 'Чужой'}
-  ]}); openStorefront('Продавец', '@id101', '', 101)`);
+  ]}); storefrontState.subscriptions = [{userId: 101, expiresAt: null}];
+  openStorefront('Продавец', '@id101', '', 101)`);
   assert.match(app.element('storefront-list').innerHTML, /Свой/);
   assert.doesNotMatch(app.element('storefront-list').innerHTML, /Чужой/);
   assert.match(app.eval('renderItemCard(marketItems[0])'), /data-market-action="remove"/);

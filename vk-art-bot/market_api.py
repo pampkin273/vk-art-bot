@@ -16,6 +16,8 @@ from uuid import UUID
 
 from aiohttp import web
 
+from miniapp_admin import add_admin_routes, initialize_admin_database, role_for, valid_id
+
 
 CATEGORIES = {"weapon", "shield", "head", "body", "pants", "legs", "mod", "limit", "misc"}
 ROOT = Path(__file__).resolve().parent
@@ -38,8 +40,8 @@ def verify_user(authorization, secret, app_id):
         issued_at = int(params["vk_ts"])
     except (KeyError, ValueError):
         raise web.HTTPUnauthorized(text="Некорректные параметры запуска VK.")
-    age = time.time() - issued_at
-    if params.get("vk_app_id") != app_id or user_id <= 0 or age < -60 or age > 86400:
+    age = int(time.time()) - issued_at
+    if params.get("vk_app_id") != app_id or not valid_id(user_id) or age < -60 or age > 86400:
         raise web.HTTPUnauthorized(text="Откройте приложение заново через VK.")
     return user_id
 
@@ -122,10 +124,15 @@ def snapshot(db):
     return {"items": items, "revision": revision}
 
 
-def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), serve_static=True):
+def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), serve_static=True,
+               *, owner_id=208825850, legacy_clan_settings=None):
     if not secret or not app_id:
         raise ValueError("Задайте VK_APP_SECRET и VK_APP_ID.")
     initialize_database(database_path)
+    initialize_admin_database(database_path, owner_id, admin_ids, legacy_clan_settings)
+
+    def authenticate(request):
+        return verify_user(request.headers.get("Authorization", ""), secret, str(app_id))
 
     @web.middleware
     async def errors_and_cors(request, handler):
@@ -140,8 +147,8 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), 
         except web.HTTPException as error:
             response = web.json_response({"error": error.text}, status=error.status)
         except sqlite3.Error:
-            logging.exception("Marketplace database operation failed")
-            response = web.json_response({"error": "Не удалось сохранить рынок. Повторите запрос."}, status=503)
+            logging.exception("Mini App database operation failed")
+            response = web.json_response({"error": "Хранилище недоступно. Повторите запрос."}, status=503)
         if cors and origin in allowed_origins:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
@@ -156,7 +163,7 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), 
         user_id = None
         data = None
         if request.method != "GET":
-            user_id = verify_user(request.headers.get("Authorization", ""), secret, str(app_id))
+            user_id = authenticate(request)
         if request.method == "POST":
             try:
                 data = validate_batch(await request.json())
@@ -190,13 +197,14 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), 
                     db.execute("UPDATE market_state SET revision = revision + 1")
             elif request.method == "DELETE":
                 lot_id = request.match_info.get("lot_id")
+                can_moderate = role_for(db, user_id, owner_id) != "player"
                 if lot_id:
                     row = db.execute("SELECT seller_id FROM lots WHERE id = ?", (lot_id,)).fetchone()
-                    if row and row[0] != user_id and user_id not in admin_ids:
+                    if row and row[0] != user_id and not can_moderate:
                         raise web.HTTPForbidden(text="Снять лот может его продавец или администратор.")
                     db.execute("DELETE FROM lots WHERE id = ?", (lot_id,))
                 else:
-                    if user_id not in admin_ids:
+                    if not can_moderate:
                         raise web.HTTPForbidden(text="Очистка рынка доступна администратору.")
                     db.execute("DELETE FROM lots")
                 db.execute("UPDATE market_state SET revision = revision + 1")
@@ -211,6 +219,7 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), 
         app.router.add_route(method, "/api/market", market)
     app.router.add_route("DELETE", "/api/market/{lot_id:[0-9]+}", market)
     app.router.add_route("OPTIONS", "/api/market/{lot_id:[0-9]+}", market)
+    add_admin_routes(app, database_path, owner_id, authenticate)
     app.router.add_get("/", index)
     if serve_static:
         app.router.add_static("/", ROOT / "miniapp")
@@ -218,12 +227,15 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), 
 
 
 if __name__ == "__main__":
-    config = json.loads((ROOT / "miniapp" / "admin_config.json").read_text(encoding="utf-8"))
+    config = json.loads((ROOT / "admin_config.json").read_text(encoding="utf-8"))
+    data_dir = os.environ.get("DATA_DIR")
     app = create_app(
         os.environ.get("MARKET_DB", str(ROOT / "market.sqlite3")),
         os.environ["VK_APP_SECRET"],
         os.environ["VK_APP_ID"],
         allowed_origins=os.environ.get("MARKET_ALLOWED_ORIGINS", "").split(),
         admin_ids=set(config["adminIds"]),
+        owner_id=config["superAdminId"],
+        legacy_clan_settings=Path(data_dir) / "clan_settings.json" if data_dir else None,
     )
     web.run_app(app, host=os.environ.get("MARKET_HOST", "127.0.0.1"), port=int(os.environ.get("MARKET_PORT", "8088")))

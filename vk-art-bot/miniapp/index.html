@@ -346,8 +346,8 @@
           <!-- Баннер панели -->
           <div class="admin-banner">
             <div class="admin-badge-row">
-              <span class="pixel-badge gold-badge">ГЛАВНЫЙ АДМИНИСТРАТОР: GEEK_MANN</span>
-              <span id="current-admin-status" class="admin-status-indicator">● АКТИВЕН</span>
+              <span class="pixel-badge gold-badge">УПРАВЛЕНИЕ MINI APP</span>
+              <span id="current-admin-status" class="admin-status-indicator"></span>
             </div>
             <p class="admin-desc">
               Настройка тарифов аренды лавок, назначение администраторов и мониторинг активных подписок.
@@ -363,29 +363,29 @@
             <div class="pixel-grid grid-3" style="margin-bottom: 8px;">
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="pixel-label">ЦЕНА В ЯДРАХ 🔮:</label>
-                <input type="number" id="cfg-cores-price" class="pixel-input" value="27000" min="100">
+                <input type="number" id="cfg-cores-price" class="pixel-input" min="100" oninput="editTariff()">
               </div>
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="pixel-label">ЦЕНА В RND 🪙:</label>
-                <input type="number" id="cfg-rnd-price" class="pixel-input" value="1000" min="10">
+                <input type="number" id="cfg-rnd-price" class="pixel-input" min="10" oninput="editTariff()">
               </div>
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="pixel-label">СРОК (ДНЕЙ):</label>
-                <input type="number" id="cfg-rent-days" class="pixel-input" value="30" min="1" max="365">
+                <input type="number" id="cfg-rent-days" class="pixel-input" min="1" max="365" oninput="editTariff()">
               </div>
             </div>
 
             <div class="admin-subtext" style="margin-top: 4px; margin-bottom: 10px; color: var(--gold); font-size: 8.5px; line-height: 1.3;">
-              🛡️ <b>Получатель в ToR:</b> «Ярость всегда рядом» (ID 208825850 / geek_mann). Чек перевода проверяется ботом автоматически.
+              Администратор проверяет поступление валюты в ToR и выдаёт лавку вручную.
             </div>
 
-            <button type="button" class="pixel-btn primary-btn full-btn" onclick="saveAdminSettings()">
+            <button type="button" id="save-admin-tariff" class="pixel-btn primary-btn full-btn hidden" onclick="saveAdminSettings()">
               💾 СОХРАНИТЬ ТАРИФЫ АРЕНДЫ
             </button>
           </div>
 
           <!-- БЛОК 2: УПРАВЛЕНИЕ ДОСТУПОМ К АДМИНКЕ -->
-          <div class="admin-card">
+          <div class="admin-card hidden" id="admin-role-controls">
             <div class="card-title-row">
               <span class="admin-card-title">👥 СПИСОК АДМИНИСТРАТОРОВ</span>
             </div>
@@ -414,7 +414,7 @@
             <div class="manual-grant-box">
               <label class="pixel-label">РУЧНАЯ ВЫДАЧА / ПРОДЛЕНИЕ ЛАВКИ:</label>
               <div class="admin-add-row">
-                <input type="text" id="manual-store-user" class="pixel-input" placeholder="Ник или @id игрока">
+                <input type="text" id="manual-store-user" class="pixel-input" placeholder="VK-ID или ссылка vk.ru/id…">
                 <button type="button" class="pixel-btn sm-btn accept-btn" onclick="grantManualStorefront()">
                   👑 ВЫДАТЬ
                 </button>
@@ -465,11 +465,11 @@
               <button type="button" class="pixel-btn sm-btn tariff-btn" onclick="cleanExpiredSubscriptions()" title="Удалить просроченные подписки">
                 🧹 Очистить истёкшие лавки
               </button>
-              <button type="button" class="pixel-btn sm-btn" onclick="exportFullDataBackup()" title="Скачать JSON с резервной копией">
-                💾 Экспорт базы (JSON)
+              <button type="button" class="pixel-btn sm-btn" onclick="exportFullDataBackup()" title="Скачать снимок для просмотра">
+                💾 Экспорт списка (JSON)
               </button>
-              <button type="button" class="pixel-btn sm-btn" onclick="triggerImportBackup()" title="Восстановить данные из JSON">
-                📥 Импорт базы (JSON)
+              <button type="button" class="pixel-btn sm-btn" onclick="triggerImportBackup()" title="Подготовить сохранённые лоты к переносу">
+                📥 Импорт старых лотов
               </button>
               <button type="button" class="pixel-btn sm-btn alt-btn" onclick="clearPendingProposals()" title="Очистить очередь модерации знамений">
                 🔮 Сбросить знамения
@@ -611,16 +611,16 @@
           </div>
         </div>
 
-        <div class="rent-tariffs-box">
-          <label class="pixel-label">СТОИМОСТЬ АРЕНДЫ (НА <span id="rent-days-label">30</span> ДНЕЙ):</label>
+        <div id="rent-tariffs" class="rent-tariffs-box hidden">
+          <label class="pixel-label">СТОИМОСТЬ АРЕНДЫ (ДНЕЙ: <span id="rent-days-label"></span>)</label>
           <div class="pixel-grid grid-2" style="margin-top: 4px;">
             <div class="tariff-chip">
               <span class="tariff-currency">ЯДРА 🔮</span>
-              <span id="rent-cores-val" class="tariff-amount text-gold">27,000</span>
+              <span id="rent-cores-val" class="tariff-amount text-gold"></span>
             </div>
             <div class="tariff-chip">
               <span class="tariff-currency">RND 🪙</span>
-              <span id="rent-rnd-val" class="tariff-amount text-gold">1,000</span>
+              <span id="rent-rnd-val" class="tariff-amount text-gold"></span>
             </div>
           </div>
         </div>
@@ -628,15 +628,13 @@
         <div class="rent-instruction-box">
           <label class="pixel-label">КАК ОПЛАТИТЬ И АКТИВИРОВАТЬ ЛАВКУ:</label>
           <ol class="rent-steps-list">
-            <li>Переведите в игре ToR нужную сумму персонажу <b id="rent-recipient-label" class="highlight-price">Ярость всегда рядом</b> (vk.com/id208825850).</li>
-            <li>Откройте диалог с нашим ботом и <b>перешлите официальное сообщение-чек от игры ToR</b> о переводе.</li>
-            <li>Бот автоматически проверит подлинность и свежесть чека игры и мгновенно активирует вашу Торговую лавку на 30 дней!</li>
+            <li>Напишите одному из администраторов ниже. Уточните, кому переводить валюту в ToR.</li>
+            <li>Переведите согласованную сумму в игре и сообщите администратору о переводе.</li>
+            <li>Администратор проверит поступление и включит лавку вручную.</li>
           </ol>
         </div>
 
-        <a href="https://vk.me/club241412610" target="_blank" class="pixel-btn primary-btn full-btn" style="text-decoration:none; text-align:center; display:block; padding:12px 10px; font-size:10px; margin-top:10px;">
-          💬 ПЕРЕЙТИ В ЛС С БОТОМ И ПЕРЕСЛАТЬ ЧЕК
-        </a>
+        <div id="rent-admin-contacts" class="pixel-grid grid-2"></div>
       </div>
     </div>
   </div>

@@ -10,9 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "vk-art-bot"
 RUNTIME_FILES = (
     "bot.py", "bot_runtime.py", "chat_guard.py", "state_backups.py", "tor_profiles.py",
-    "run_services.py", "market_api.py", "requirements.txt", "miniapp/index.html",
+    "run_services.py", "market_api.py", "miniapp_admin.py", "requirements.txt", "miniapp/index.html",
     "miniapp/app.js", "miniapp/market-client.js", "miniapp/style.css",
-    "miniapp/admin_config.json", "miniapp/assets/dhatelle_emblem.jpg",
+    "admin_config.json", "miniapp/assets/dhatelle_emblem.jpg",
 )
 LAUNCHER = '''import os
 import sys

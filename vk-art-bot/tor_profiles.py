@@ -128,3 +128,67 @@ def fresh_profile(source, now: float, max_age: int = 86400) -> bool:
     if isinstance(date, datetime):
         date = date.timestamp()
     return isinstance(date, (int, float)) and -300 <= now - date <= max_age
+
+
+def normalize_guild_name(guild_name: str) -> str:
+    normalized = (guild_name or "").strip().lower().replace("ё", "е")
+    for apostrophe in ("'", "’", "‘", "ʼ", "`", "´"):
+        normalized = normalized.replace(apostrophe, "")
+    return "".join(character for character in normalized if character.isalnum())
+
+
+def get_customer_tariff(guild_name: str | None) -> dict:
+    """
+    Определяет тариф и условия заказа арта по названию гильдии:
+    - Dha't'elle: бесплатно
+    - 7-я рота (Седьмая рота): бесплатно
+    - Союзники (Zащитники, Красное&белое, Донные Падальщики, Zакат/Закат): скидка 50% (250 ₽)
+    - Враги / Карпы (Carpe Diem, CarpeDiem Academ): заблокировано
+    - Нейтралы: стандартная цена (500 ₽)
+    """
+    if not guild_name:
+        return {
+            "type": "standard",
+            "price": 500,
+            "label": "Нейтрал (стандартная цена: 500 ₽)",
+            "blocked": False,
+        }
+
+    norm = normalize_guild_name(guild_name)
+    norm_rus = norm.replace("z", "з")
+
+    # 100% бесплатные гильдии (наш клан Dha't'elle и братская 7-я рота)
+    if norm == "dhatelle" or norm_rus in {"7ярота", "7рота", "седьмаярота"}:
+        label = "Соклановец Dha't'elle (Бесплатно)" if norm == "dhatelle" else "Братская гильдия 7-я рота (Бесплатно)"
+        return {
+            "type": "free",
+            "price": 0,
+            "label": label,
+            "blocked": False,
+        }
+
+    # Союзники со скидкой 50% (250 ₽)
+    ally_keys = ("защитники", "красноебелое", "донныепадальщики", "закат")
+    if any(ally_key in norm_rus for ally_key in ally_keys):
+        return {
+            "type": "ally",
+            "price": 250,
+            "label": "Союзник (скидка 50%: 250 ₽)",
+            "blocked": False,
+        }
+
+    carp_keys = ("carpediem", "carpediemacadem")
+    if any(carp_key in norm for carp_key in carp_keys):
+        return {
+            "type": "enemy",
+            "price": 0,
+            "label": "Враг (Carpe Diem)",
+            "blocked": True,
+        }
+
+    return {
+        "type": "standard",
+        "price": 500,
+        "label": "Нейтрал (стандартная цена: 500 ₽)",
+        "blocked": False,
+    }

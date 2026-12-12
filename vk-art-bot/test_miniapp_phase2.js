@@ -184,6 +184,8 @@ const mockElements = {
   'market-store-action-box': new MockElement('market-store-action-box'),
   'user-orders-list': new MockElement('user-orders-list'),
   'user-orders-count': new MockElement('user-orders-count'),
+  'order-desc': new MockElement('order-desc'),
+  'order-references': new MockElement('order-references'),
   'clear-orders-btn': new MockElement('clear-orders-btn'),
   'pixel-toast': new MockElement('pixel-toast'),
   'toast-message': new MockElement('toast-message'),
@@ -210,12 +212,32 @@ const proposals = [];
 const phrases = [];
 const adminCalls = [];
 const processedStorefrontRequests = new Set();
+const artRequests = [];
+const savedArtOrders = new Map();
 let signedUser = ownerId;
 let loseStorefrontReply = false;
+let loseArtReply = false;
 
 function mockApi(path, { method = 'GET', body } = {}) {
   const role = signedUser === ownerId ? 'owner' : contacts.includes(signedUser) ? 'admin' : 'player';
   if (path === '/api/viewer') return { userId: signedUser, role };
+  if (path === '/api/orders') {
+    if (method === 'POST') {
+      artRequests.push(body);
+      if (!savedArtOrders.has(body.requestId)) {
+        savedArtOrders.set(body.requestId, {
+          orderId: '0123abcd0123456789abcdef01234567', race: body.race, style: body.style,
+          status: 'queued', label: 'Отправляем художникам'
+        });
+      }
+      if (loseArtReply) {
+        loseArtReply = false;
+        throw new Error('Ответ потерян');
+      }
+      return { orderId: savedArtOrders.get(body.requestId).orderId };
+    }
+    return { items: [...savedArtOrders.values()], tariff: { price: 500, label: 'Стандартный тариф' } };
+  }
   if (path === '/api/oracle') {
     if (method === 'POST') {
       proposals.push({ id: proposals.length + 1, date: 'Сегодня', ...body });
@@ -485,23 +507,22 @@ assert('Revocation refreshes the shared storefront view', !evalIn('hasStorefront
 // ==========================================
 console.log('\n--- TEST SUITE 6: User Orders & Dynamic Controls ---');
 
-// Test 6.1: User Order History Deletion
-evalIn(`
-  saveUserOrderRecord({ order_id: 'ord_123', race: 'Человек', style: 'Аниме', date: '26.10.2026' });
-  saveUserOrderRecord({ order_id: 'ord_456', race: 'Эльф', style: 'Реализм', date: '26.10.2026' });
-`);
-let ordersList = evalIn('loadUserOrders()');
-assert(
-  'User orders saved and retrievable (2 orders)',
-  ordersList.length === 2
-);
-
+// Direct submission survives a lost acknowledgement and renders only server status.
+localStorageData.dhatelle_user_orders = JSON.stringify([{ order_id: 'ord_123' }]);
+mockElements['order-desc'].value = 'Тестовый персонаж стоит среди снежных гор в серебряных доспехах.';
+mockElements['order-references'].value = 'https://vk.ru/photo123_456';
+loseArtReply = true;
+await evalIn('submitArtOrder()');
+assert('A lost order response preserves the form', mockElements['order-desc'].value.length >= 50);
+await evalIn('submitArtOrder()');
+assert('The same request ID is reused on retry',
+  artRequests.length === 2 && artRequests[0].requestId === artRequests[1].requestId && savedArtOrders.size === 1);
+assert('The server order ID and pending status appear in the app',
+  /0123abcd.*Отправляем художникам/s.test(mockElements['user-orders-list'].innerHTML));
+assert('The accepted form is cleared', mockElements['order-desc'].value === '');
 evalIn('removeUserOrder("ord_123")');
-ordersList = evalIn('loadUserOrders()');
-assert(
-  'removeUserOrder successfully removed specific order ord_123',
-  ordersList.length === 1 && ordersList[0].order_id === 'ord_456'
-);
+assert('Deleting an old draft preserves the server order',
+  evalIn('loadUserOrders().length') === 0 && mockElements['user-orders-count'].textContent === '1');
 
 // Test 6.2: Dynamic Market Button (Rent vs My Storefront)
 // Unsubscribed user:

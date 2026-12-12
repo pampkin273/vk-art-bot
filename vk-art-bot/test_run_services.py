@@ -40,6 +40,8 @@ class TestHostedServices(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await (await client.get("/health")).json())["status"], "setup")
         self.assertEqual((await (await client.get("/api/market")).json())["items"], [])
         self.assertEqual((await client.post("/api/market", json={})).status, 503)
+        self.assertEqual((await client.get("/api/orders")).status, 401)
+        self.assertEqual((await client.post("/api/orders", json={})).status, 503)
         page = await (await client.get("/")).text()
         self.assertIn('src="market-client.js"', page)
         self.assertEqual((await client.get("/market-client.js")).status, 200)

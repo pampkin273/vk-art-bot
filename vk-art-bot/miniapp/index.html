@@ -141,27 +141,20 @@
 
             <!-- Шаг 6: Референсы -->
             <div class="form-group">
-              <label class="pixel-label">6. РЕФЕРЕНСЫ</label>
-              <div class="ref-box">
-                <div class="ref-desc">
-                  <span>🖼 Прикрепить скриншот или пример:</span>
-                  <p class="ref-sub">Фото можно передать прямо боту в ЛС после оформления заявки.</p>
-                </div>
-                <button type="button" id="ref-toggle-btn" class="pixel-btn sm-btn" onclick="toggleRefStatus()">
-                  <span id="ref-status-text">В ЛС бота (0)</span>
-                </button>
-              </div>
+              <label class="pixel-label" for="order-references">6. РЕФЕРЕНСЫ</label>
+              <textarea id="order-references" class="pixel-textarea" rows="2" maxlength="400"
+                placeholder="До трёх прямых ссылок на фото VK, по одной на строку"></textarea>
             </div>
 
             <!-- Итог и кнопка отправки -->
             <div class="order-summary-box">
               <div class="summary-line">
                 <span>Тариф гильдии:</span>
-                <span class="highlight-free">Соклан Dha't'elle</span>
+                <span id="order-tariff" class="highlight-free">Уточняется по профилю ToR</span>
               </div>
               <div class="summary-line">
                 <span>Стоимость арта:</span>
-                <span class="highlight-price">0 ₽ (Бесплатно)</span>
+                <span id="order-price" class="highlight-price">—</span>
               </div>
               <div class="summary-line">
                 <span>Гарант сделки:</span>
@@ -173,6 +166,8 @@
               <span class="btn-glitch"></span>
               ⚡ ОТПРАВИТЬ ЗАКАЗ ХУДОЖНИКАМ
             </button>
+            <p id="order-status" class="pixel-hint" aria-live="polite"></p>
+            <a class="pixel-hint" href="https://vk.me/club241412610" target="_blank" rel="noopener noreferrer">Открыть ЛС бота для проверки профиля ToR</a>
           </form>
 
           <!-- Блок: Мои текущие заказы арта -->
@@ -181,8 +176,8 @@
               <span class="admin-card-title">📋 МОИ ЗАКАЗЫ АВАТАРОК</span>
               <div style="display: flex; gap: 6px; align-items: center;">
                 <span id="user-orders-count" class="stat-pill-val highlight-price">0</span>
-                <button type="button" id="clear-orders-btn" class="pixel-btn sm-btn reject-btn hidden" onclick="clearAllUserOrders()" style="font-size: 7px; padding: 2px 6px;" title="Очистить завершенные или старые заказы">
-                  🗑 Очистить
+                <button type="button" id="clear-orders-btn" class="pixel-btn sm-btn reject-btn hidden" onclick="clearAllUserOrders()" style="font-size: 7px; padding: 2px 6px;">
+                  Очистить черновики
                 </button>
               </div>
             </div>

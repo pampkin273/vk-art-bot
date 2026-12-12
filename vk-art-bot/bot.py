@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone, timedelta
@@ -15,12 +16,14 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-from vkbottle import Bot, Keyboard, Text, GroupEventType, Callback, EMPTY_KEYBOARD
+from vkbottle import Bot, Keyboard, Text, OpenLink, GroupEventType, Callback, EMPTY_KEYBOARD
 from vkbottle.bot import Message, MessageEvent
 from vkbottle import KeyboardButtonColor
 
+from art_orders import ORDER_STATUS_LABELS, art_order_status, due_art_orders, record_art_attempt
+from bot_runtime import failure_details
 from chat_guard import CommandLimiter, addressed_text, command_token, matches_command
-from tor_profiles import parse_profile, fresh_profile, preserve_message_format
+from tor_profiles import parse_profile, fresh_profile, preserve_message_format, normalize_guild_name, get_customer_tariff
 from vkbottle.dispatch.views.bot.message import BotMessageView
 from vkbottle.framework.labeler import BotLabeler
 
@@ -38,6 +41,7 @@ if not TOKEN:
 # ARTIST_CHAT_ID = 2000000003
 ARTIST_CHAT_ID = int(os.getenv("ARTIST_CHAT_ID", "2000000003"))
 TOR_BOT_GROUP_ID = 227820718
+MINI_APP_URL = f"https://vk.ru/app{int(os.getenv('VK_APP_ID', '54848001'))}"
 
 # Высший офицерский состав (ВОС)
 # morohrono (706284129), motheroftor (31959523), geek_mann (208825850), pain_lolikox (629691481)
@@ -514,70 +518,6 @@ async def check_clan_chat_membership(message: Message, user_id: int) -> bool:
         return False
     await message.answer("Владелец карточки ToR сейчас не состоит в клановой беседе.")
     return False
-
-
-def normalize_guild_name(guild_name: str) -> str:
-    normalized = normalize(guild_name)
-    for apostrophe in ("'", "’", "‘", "ʼ", "`", "´"):
-        normalized = normalized.replace(apostrophe, "")
-    return "".join(character for character in normalized if character.isalnum())
-
-
-def get_customer_tariff(guild_name: Optional[str]) -> dict:
-    """
-    Определяет тариф и условия заказа арта по названию гильдии:
-    - Dha't'elle: бесплатно
-    - 7-я рота (Седьмая рота): бесплатно
-    - Союзники (Zащитники, Красное&белое, Донные Падальщики, Zакат/Закат): скидка 50% (250 ₽)
-    - Враги / Карпы (Carpe Diem, CarpeDiem Academ): заблокировано
-    - Нейтралы: стандартная цена (500 ₽)
-    """
-    if not guild_name:
-        return {
-            "type": "standard",
-            "price": 500,
-            "label": "Нейтрал (стандартная цена: 500 ₽)",
-            "blocked": False,
-        }
-
-    norm = normalize_guild_name(guild_name)
-    norm_rus = norm.replace("z", "з")
-
-    # 100% бесплатные гильдии (наш клан Dha't'elle и братская 7-я рота)
-    if norm == "dhatelle" or norm_rus in {"7ярота", "7рота", "седьмаярота"}:
-        label = "Соклановец Dha't'elle (Бесплатно)" if norm == "dhatelle" else "Братская гильдия 7-я рота (Бесплатно)"
-        return {
-            "type": "free",
-            "price": 0,
-            "label": label,
-            "blocked": False,
-        }
-
-    # Союзники со скидкой 50% (250 ₽)
-    ally_keys = ("защитники", "красноебелое", "донныепадальщики", "закат")
-    if any(ally_key in norm_rus for ally_key in ally_keys):
-        return {
-            "type": "ally",
-            "price": 250,
-            "label": "Союзник (скидка 50%: 250 ₽)",
-            "blocked": False,
-        }
-
-    carp_keys = ("carpediem", "carpediemacadem")
-    if any(carp_key in norm for carp_key in carp_keys):
-        return {
-            "type": "enemy",
-            "price": 0,
-            "label": "Враг (Carpe Diem)",
-            "blocked": True,
-        }
-
-    return {
-        "type": "standard",
-        "price": 500,
-        "label": "Нейтрал (стандартная цена: 500 ₽)",
-        "blocked": False,
-    }
 
 
 def customer_profile_record(profile: dict, user_id: int, source: str) -> dict:
@@ -1318,6 +1258,8 @@ def make_keyboard(
 
 def main_keyboard() -> str:
     keyboard = Keyboard(one_time=False)
+    keyboard.add(OpenLink(MINI_APP_URL, "🎨 Открыть приложение"))
+    keyboard.row()
     keyboard.add(Text("📋 Мои заказы"), color=KeyboardButtonColor.PRIMARY)
     return keyboard.get_json()
 
@@ -1662,19 +1604,14 @@ def customer_orders_text(customer_id: int) -> str:
     if not user_orders:
         return (
             "У тебя пока нет заказов художникам.\n"
-            "Оформить заказ на арт можно в Мини-Приложении сообщества."
+            "Оформить заказ на арт можно кнопкой «Открыть приложение»."
         )
 
-    status_labels = {
-        "waiting": "Ожидает художника",
-        "in_progress": "В работе",
-        "completed": "Выполнено",
-    }
     lines = ["📋 Твои заказы:"]
     for order_id, order in user_orders:
         race = order.get("race", "Раса не указана")
         style = order.get("style", "Стиль не указан")
-        status_text = status_labels.get(order.get("status"), "Статус неизвестен")
+        status_text = ORDER_STATUS_LABELS.get(art_order_status(order), "Статус неизвестен")
         lines.append(
             f"\nЗаказ {order_id[:8]} — {status_text}\n"
             f"{race}, {style}"
@@ -1706,10 +1643,9 @@ def build_artist_order(
     last_name: str,
 ) -> str:
     references = order_reference_attachments(order)
-    reference_summary = (
-        f"будет отправлено отдельно ({len(references)})"
-        if references
-        else "отсутствует"
+    links = order.get("reference_links") or []
+    reference_summary = "\n".join(links) or (
+        f"будет отправлено отдельно ({len(references)})" if references else "отсутствует"
     )
 
     return (
@@ -1833,7 +1769,7 @@ async def order_handler(message: Message):
             "2. Данные профиля ToR проверяются для расчета союзных скидок.\n"
             "3. Информацию профиля необходимо обновлять раз в месяц или при смене гильдии.\n\n"
             "🎨 Оформление заказов на арт теперь происходит в Мини-Приложении ВКонтакте!\n"
-            "После выгрузки приложения в ВК прямо здесь появится кнопка быстрого запуска."
+            "Нажмите «Открыть приложение», чтобы оформить заказ."
         )
         await message.answer(
             disclaimer,
@@ -1862,7 +1798,8 @@ async def order_handler(message: Message):
             "Перед использованием данного бота отправь сюда свой "
             "профиль из ToR не позднее 24 часов.\n\n"
             "⚠️ Информацию о гильдии необходимо обновлять раз в месяц или при смене гильдии. "
-            "Гарант заказов — Даша (@motheroftor)."
+            "Гарант заказов — Даша (@motheroftor).",
+            keyboard=main_keyboard(),
         )
         return
 
@@ -1911,8 +1848,7 @@ async def order_handler(message: Message):
         f"🏰 Ваша гильдия: {guild_name}\n"
         f"💰 Ваш тариф: {tariff.get('label', 'Бесплатно')}\n"
         f"🛡️ Гарант сделок: Даша (@motheroftor)\n\n"
-        "✨ В мини-приложении доступен интерактивный выбор расы, стиля, настроения, подсчет стоимости и передача описания персонажа.\n\n"
-        "📱 Анкета в личных сообщениях бота отключена в пользу удобного приложения. Как только приложение будет опубликовано в сообществе, прямо здесь появится кнопка запуска «Приложение» в 1 клик!\n\n"
+        "🎨 Нажмите «Открыть приложение», заполните анкету и отправьте заказ художникам.\n\n"
         "📋 Для проверки статуса ваших текущих заказов нажмите «📋 Мои заказы»."
     )
     await message.answer(app_message, keyboard=main_keyboard())
@@ -1923,69 +1859,105 @@ async def order_handler(message: Message):
 # ИНТЕГРАЦИЯ С МИНИ-ПРИЛОЖЕНИЕМ (API ПРИЁМА ЗАКАЗОВ)
 # ============================================================
 
-async def submit_order_from_app(customer_id: int, order_data: dict) -> tuple[bool, str]:
-    """
-    Создаёт заказ, поступивший из VK Mini App:
-    - Отправляет заявку в чат художников ARTIST_CHAT_ID с кнопкой принятия.
-    - Сохраняет в order_records и orders.json.
-    - Возвращает (True, order_id) или (False, error_message).
-    """
-    user_data = await get_user_name(customer_id)
-    first_name = user_data[0] if user_data else "Игрок"
-    last_name = user_data[1] if user_data else ""
-    order_id = uuid4().hex
+async def submit_order_from_app(customer_id: int, order_data: dict, *,
+                                submission_id=None, created_at=None) -> tuple[bool, str]:
+    order_id = submission_id or uuid4().hex
+    record = order_records.get(order_id)
+    if record is not None and record["status"] != "dispatching":
+        return True, order_id
 
-    artist_message = build_artist_order(
-        order=order_data,
-        order_id=order_id,
-        customer_id=customer_id,
-        first_name=first_name,
-        last_name=last_name,
-    )
+    if record is None:
+        user_data = await get_user_name(customer_id)
+        first_name, last_name = user_data or ("Игрок", "")
+        card = build_artist_order(order_data, order_id, customer_id, first_name, last_name)
+        record = {
+            "customer_id": customer_id,
+            "created_at": created_at or int(time.time()),
+            "status": "dispatching",
+            "race": order_data.get("race", "Не указана"),
+            "style": order_data.get("style", "Не указан"),
+            "guild": order_data.get("guild", "не указана"),
+            "payment_type": order_data.get("payment_type", "free"),
+            "price": order_data.get("price", 0),
+            "references": order_reference_attachments(order_data),
+            "artist_message": card,
+            "artist_message_cmid": None,
+            "artist_id": None,
+            "artist_name": None,
+            "result_sent": False,
+            "request_random_id": get_random_id(),
+        }
+        if submission_id:
+            # Commit the card and VK deduplication key before crossing the network.
+            order_records[order_id] = record
+            if not save_order_records():
+                order_records.pop(order_id, None)
+                return False, "Хранилище заказов временно недоступно."
 
     try:
         await bot.api.messages.send(
             peer_id=ARTIST_CHAT_ID,
-            random_id=get_random_id(),
-            message=artist_message,
+            random_id=record["request_random_id"],
+            message=record["artist_message"],
             keyboard=accept_keyboard(order_id),
         )
     except Exception as error:
-        print(f"[ERROR] Не удалось отправить заказ в чат художников: {error}")
-        return False, str(error)
+        print(f"[ERROR] Не подтверждена отправка заказа {order_id[:8]}: {failure_details(error)}")
+        return False, "VK не подтвердил отправку заявки."
 
-    references = order_reference_attachments(order_data)
+    if record["status"] == "dispatching":
+        record["status"] = "waiting"
+        order_records[order_id] = record
+        if not save_order_records() and submission_id:
+            record["status"] = "dispatching"
+            return False, "Хранилище заказов временно недоступно."
+
+    references = record["references"]
     if references:
         try:
             await bot.api.messages.send(
                 peer_id=ARTIST_CHAT_ID,
                 random_id=get_random_id(),
-                message=(
-                    f"🖼 Референсы к заказу {order_id[:8]} "
-                    f"({len(references)} изображения)"
-                ),
+                message=f"🖼 Референсы к заказу {order_id[:8]} ({len(references)} изображения)",
                 attachment=",".join(references),
             )
         except Exception as error:
-            print(f"[ERROR] Не удалось отправить референс заказа {order_id[:8]}: {error}")
-
-    order_records[order_id] = {
-        "customer_id": customer_id,
-        "status": "waiting",
-        "race": order_data.get("race", "Не указана"),
-        "style": order_data.get("style", "Не указан"),
-        "guild": order_data.get("guild", "не указана"),
-        "payment_type": order_data.get("payment_type", "free"),
-        "price": order_data.get("price", 0),
-        "references": references,
-        "artist_message": artist_message,
-        "artist_message_cmid": None,
-        "artist_id": None,
-        "artist_name": None,
-        "result_sent": False,
-    }
-    save_order_records()
+            print(f"[ERROR] Не удалось отправить референсы {order_id[:8]}: {failure_details(error)}")
     return True, order_id
+
+
+async def dispatch_art_order(database, job):
+    order_id = job["order_id"]
+    customer_id = job["customer_id"]
+    record = order_records.get(order_id)
+    if record and record["status"] != "dispatching":
+        record_art_attempt(database, job, sent=True)
+        return
+    profile = customer_profiles.get(str(customer_id))
+    if profile is None:
+        record_art_attempt(database, job, error="Перешлите свежий статус ToR в ЛС боту.")
+        return
+    guild = profile.get("guild")
+    tariff = get_customer_tariff(guild)
+    if profile.get("payment_type") == "enemy" or tariff["blocked"]:
+        record_art_attempt(database, job, error="Для вашей гильдии заказы недоступны.")
+        return
+    data = json.loads(job["payload"])
+    data.update(guild=guild or "Без гильдии", payment_type=tariff["type"], price=tariff["price"])
+    ok, detail = await submit_order_from_app(
+        customer_id, data, submission_id=order_id, created_at=job["created_at"],
+    )
+    record_art_attempt(database, job, sent=ok, retry=not ok, error=None if ok else detail)
+
+
+async def art_order_worker(database):
+    while True:
+        try:
+            for job in due_art_orders(database):
+                await dispatch_art_order(database, job)
+        except sqlite3.Error as error:
+            print(f"[WARNING] Перенос заявки отложен: {failure_details(error)}", flush=True)
+        await asyncio.sleep(2)
 
 
 async def handle_app_order_message(message: Message):
@@ -2117,9 +2089,10 @@ async def handle_message_event(event: MessageEvent):
         return
 
     artist_id = event_data.user_id
+    previous_order = order_record.copy()
 
     if action == "accept_order":
-        if order_record["status"] != "waiting":
+        if order_record["status"] not in {"waiting", "dispatching"}:
             await answer_callback("Этот заказ уже принят.")
             return
         order_record["status"] = "in_progress"
@@ -2146,7 +2119,11 @@ async def handle_message_event(event: MessageEvent):
     else:
         return
 
-    save_order_records()
+    if not save_order_records():
+        order_record.clear()
+        order_record.update(previous_order)
+        await answer_callback("Не удалось сохранить статус заказа. Попробуйте ещё раз.")
+        return
 
     artist_data = await get_user_name(artist_id)
     if artist_data is None:
@@ -2251,6 +2228,12 @@ async def forward_artist_result(message: Message):
     if order_id is None or order is None:
         return
 
+    # Карточка указывает заказ. Результат должен быть в самом сообщении.
+    result_attachments = get_photo_attachments(message)
+    result_text = (message.text or "").strip()
+    if not result_attachments and not result_text:
+        return
+
     # Проверяем художника
     if order.get("artist_id") != message.from_id:
         await message.answer(
@@ -2263,14 +2246,6 @@ async def forward_artist_result(message: Message):
         return
 
     if order_id in result_deliveries_in_progress:
-        return
-
-    result_attachments = get_photo_attachments(message)
-    result_text = (message.text or "").strip()
-    if not result_attachments and not result_text:
-        await message.answer(
-            "В ответе не найдено фото, документа или текста с результатом."
-        )
         return
 
     customer_message = (
@@ -2387,15 +2362,14 @@ if __name__ == "__main__":
 
     print("🎨 Бот для заказов на арты запущен!")
 
-    from bot_runtime import failure_details, run_bot
+    from bot_runtime import run_bot
     from state_backups import backup_worker
 
     try:
-        asyncio.run(run_bot(
-            bot,
-            on_ready=(publish_artist_orders_button,),
-            workers=(initial_chat_setup, scheduled_reminders_worker, lambda: backup_worker(DATA_DIR)),
-        ))
+        workers = [initial_chat_setup, scheduled_reminders_worker, lambda: backup_worker(DATA_DIR)]
+        if database := os.environ.get("ART_ORDER_DATABASE"):
+            workers.append(lambda: art_order_worker(database))
+        asyncio.run(run_bot(bot, on_ready=(publish_artist_orders_button,), workers=workers))
     except KeyboardInterrupt:
         pass
     except Exception as error:

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -87,9 +88,43 @@ class TestArtDelivery(unittest.IsolatedAsyncioTestCase):
         self.messages.send.assert_awaited_once()
         self.assertEqual(self.messages.send.await_args.kwargs["peer_id"], CUSTOMER_ID)
         self.assertEqual(self.messages.send.await_args.kwargs["attachment"], "photo42_456")
+        self.assertIn("уже отправлен", reply.answer.await_args.args[0])
         saved_order = bot.load_order_records()[ORDER_ID]
         self.assertEqual(saved_order["status"], "completed")
         self.assertTrue(saved_order["result_sent"])
+
+    async def test_sticker_with_order_card_does_not_trigger_delivery_or_reply(self):
+        order = self.orders[ORDER_ID]
+        order["status"] = "completed"
+        card = {
+            "id": 100, "conversation_message_id": CARD_ID, "date": int(time.time()),
+            "from_id": -100, "peer_id": bot.ARTIST_CHAT_ID, "text": order["artist_message"],
+            "fwd_messages": [], "attachments": [],
+        }
+        for forwarded in (False, True):
+            for sent in (False, True):
+                with self.subTest(forwarded=forwarded, result_sent=sent):
+                    order["result_sent"] = sent
+                    raw = {
+                        "id": 101, "conversation_message_id": CARD_ID + 1, "date": card["date"],
+                        "from_id": ARTIST_ID, "peer_id": bot.ARTIST_CHAT_ID, "text": "",
+                        "version": 10000000, "out": 0,
+                        "attachments": [{"type": "sticker", "sticker": {
+                            "inner_type": "base_sticker_new", "sticker_id": 1,
+                        }}],
+                        "fwd_messages": [card] if forwarded else [],
+                    }
+                    if not forwarded:
+                        raw["reply_message"] = card
+                    event = {"type": "message_new", "group_id": 100, "object": {"message": raw}}
+                    message = await bot.ProfileMessageView.get_message(event, SimpleNamespace(), False)
+                    with patch.object(bot.Message, "answer", new_callable=AsyncMock) as answer:
+                        await bot.order_handler(message)
+                    answer.assert_not_awaited()
+                    self.messages.send.assert_not_awaited()
+                    self.messages.edit.assert_not_awaited()
+                    self.assertFalse(self.order_store.exists())
+                    self.assertEqual(order["result_sent"], sent)
 
     async def test_legacy_completed_order_retries_with_same_random_id_after_reload(self):
         order = self.orders[ORDER_ID]

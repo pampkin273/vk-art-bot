@@ -16,6 +16,7 @@ from uuid import UUID
 
 from aiohttp import web
 
+from art_orders import add_art_order_routes
 from miniapp_admin import add_admin_routes, initialize_admin_database, role_for, valid_id
 
 
@@ -125,7 +126,7 @@ def snapshot(db):
 
 
 def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), serve_static=True,
-               *, owner_id=208825850, legacy_clan_settings=None):
+               *, owner_id=208825850, legacy_clan_settings=None, orders_dir=None):
     if not secret or not app_id:
         raise ValueError("Задайте VK_APP_SECRET и VK_APP_ID.")
     initialize_database(database_path)
@@ -220,6 +221,8 @@ def create_app(database_path, secret, app_id, allowed_origins=(), admin_ids=(), 
     app.router.add_route("DELETE", "/api/market/{lot_id:[0-9]+}", market)
     app.router.add_route("OPTIONS", "/api/market/{lot_id:[0-9]+}", market)
     add_admin_routes(app, database_path, owner_id, authenticate)
+    if orders_dir is not None:
+        add_art_order_routes(app, database_path, orders_dir, authenticate)
     app.router.add_get("/", index)
     if serve_static:
         app.router.add_static("/", ROOT / "miniapp")

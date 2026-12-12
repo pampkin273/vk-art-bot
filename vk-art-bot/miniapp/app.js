@@ -105,6 +105,7 @@ function switchTab(tabId) {
     void refreshAdminPanel();
   }
   if (tabId === 'tab-market') refreshMarket();
+  if (tabId === 'tab-art') void refreshArtOrders();
 
   const content = document.querySelector('.app-content');
   if (content) content.scrollTop = 0;
@@ -142,152 +143,157 @@ function updateCharCount() {
   }
 }
 
-let refCount = 0;
-function toggleRefStatus() {
-  playRetroSound('click');
-  refCount = (refCount + 1) % 4;
-  const btnText = document.getElementById('ref-status-text');
-  if (btnText) {
-    btnText.textContent = refCount === 0 ? 'В ЛС бота (0)' : `Прикреплю в ЛС (${refCount})`;
-  }
-  showToast(`Количество референсов: ${refCount}`, '🖼');
-}
+let artOrders = [];
+let artTariff = null;
+let artOrderStatus = '';
+let artOrderRequest = 0;
+let artSubmitting = false;
+let pendingArtSubmission = null;
 
-function submitArtOrder() {
+async function submitArtOrder() {
   const descInput = document.getElementById('order-desc');
-  const desc = descInput ? descInput.value.trim() : '';
-
-  if (desc.length < 50) {
-    playRetroSound('click');
-    showToast('Минимум 50 символов в описании!', '⚠️');
+  const referencesInput = document.getElementById('order-references');
+  const description = descInput?.value.trim() || '';
+  if (description.length < 50 || description.length > 1000) {
+    showToast('Опишите персонажа. Нужно от 50 до 1000 символов.', '⚠️');
     descInput?.focus();
     return;
   }
-
-  const race = document.querySelector('.pixel-choice-btn[data-name="race"].active')?.dataset.val || 'Человек';
-  const gender = document.querySelector('.pixel-choice-btn[data-name="gender"].active')?.dataset.val || 'Мужской';
-  const style = document.querySelector('.pixel-choice-btn[data-name="style"].active')?.dataset.val || 'Аниме';
-  const mood = document.querySelector('.pixel-choice-btn[data-name="mood"].active')?.dataset.val || 'Мрачное/Дарк';
-
-  playRetroSound('success');
-
-  const shortId = Math.random().toString(16).substring(2, 10);
-  const fullOrderId = `ord_${shortId}`;
-
-  const orderMsg = `🎨 ЗАКАЗ НА АРТ ИЗ ПРИЛОЖЕНИЯ DHA'T'ELLE\n` +
-    `🔖 Номер заказа: ${fullOrderId}\n` +
-    `👤 Заказчик: @id${currentUserId} (${currentUserName})\n` +
-    `⚔️ Раса: ${race} | Пол: ${gender}\n` +
-    `🎭 Стиль: ${style} | Настроение: ${mood}\n` +
-    `🖼 Референсы: ${refCount} шт.\n` +
-    `📝 Описание персонажа:\n${desc}`;
-
-  saveUserOrderRecord({
-    order_id: fullOrderId,
-    race,
-    gender,
-    style,
-    mood,
-    description: desc,
-    references_count: refCount,
-    status: 'waiting',
-    date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  });
-
-  if (window.vkBridge && typeof window.vkBridge.send === 'function') {
-    window.vkBridge.send('VKWebAppCopyText', { text: orderMsg }).catch(() => {});
-  } else if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(orderMsg).catch(() => {});
+  if (artSubmitting) return;
+  if (!marketClient.userId) {
+    showToast('Откройте приложение через ВКонтакте.', '⚠️');
+    return;
   }
 
-  const botDmUrl = 'https://vk.me/club241412610';
+  const choice = (name, fallback) => document.querySelector(`.pixel-choice-btn[data-name="${name}"].active`)?.dataset.val || fallback;
+  const order = {
+    race: choice('race', 'Человек'),
+    gender: choice('gender', 'Мужской'),
+    style: choice('style', 'Аниме'),
+    mood: choice('mood', 'Мрачное/Дарк'),
+    description,
+    referenceLinks: (referencesInput?.value || '').split(/\r?\n/).map(link => link.trim()).filter(Boolean)
+  };
+  const draft = JSON.stringify(order);
+  const retryKey = 'dhatelle_art_pending_' + marketClient.userId;
+  if (!pendingArtSubmission) {
+    try { pendingArtSubmission = JSON.parse(sessionStorage.getItem(retryKey)); } catch (error) {}
+  }
+  if (!pendingArtSubmission || pendingArtSubmission.draft !== draft) {
+    pendingArtSubmission = { draft, requestId: crypto.randomUUID() };
+  }
+  try { sessionStorage.setItem(retryKey, JSON.stringify(pendingArtSubmission)); } catch (error) {}
 
-  showToast('Заказ сформирован и скопирован! Переходим в диалог с ботом...', '🎨');
+  const form = document.getElementById('art-order-form');
+  const controls = Array.from(form?.elements || []).filter(control => !control.disabled);
+  artSubmitting = true;
+  controls.forEach(control => { control.disabled = true; });
+  try {
+    const { orderId } = await marketClient.apiRequest('/api/orders', {
+      method: 'POST', body: { ...order, requestId: pendingArtSubmission.requestId }
+    });
+    pendingArtSubmission = null;
+    try { sessionStorage.removeItem(retryKey); } catch (error) {}
+    if (descInput) descInput.value = '';
+    if (referencesInput) referencesInput.value = '';
+    updateCharCount();
+    showToast(`Заявка #${orderId.slice(0, 8)} сохранена. Отправляем художникам.`, '🎨');
+    await refreshArtOrders();
+    setTimeout(refreshArtOrders, 3000);
+  } catch (error) {
+    showToast(error.message, '⚠️');
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+    artSubmitting = false;
+  }
+}
 
-  setTimeout(() => {
-    window.open(botDmUrl, '_blank');
-  }, 1000);
-
-  if (descInput) descInput.value = '';
-  updateCharCount();
-  refCount = 0;
-  const btnText = document.getElementById('ref-status-text');
-  if (btnText) btnText.textContent = 'В ЛС бота (0)';
+async function refreshArtOrders() {
+  if (!marketClient.userId) {
+    artOrderStatus = 'Откройте приложение через VK, чтобы оформить заказ и увидеть его статус.';
+    renderUserOrders();
+    return;
+  }
+  const sequence = ++artOrderRequest;
+  try {
+    const { items, tariff } = await marketClient.apiRequest('/api/orders', { authenticated: true });
+    if (sequence !== artOrderRequest) return;
+    artOrders = items;
+    artTariff = tariff;
+    artOrderStatus = tariff ? '' : 'Для заказа перешлите свежий статус ToR в ЛС боту.';
+  } catch (error) {
+    if (sequence !== artOrderRequest) return;
+    artOrderStatus = error.message;
+    if (error.status === 401) {
+      artOrders = [];
+      artTariff = null;
+    }
+  }
+  renderUserOrders();
 }
 
 function loadUserOrders() {
   try {
-    const saved = localStorage.getItem('dhatelle_user_orders');
-    if (saved) return JSON.parse(saved);
-  } catch (e) {}
-  return [];
-}
-
-function saveUserOrderRecord(order) {
-  const list = loadUserOrders();
-  list.unshift(order);
-  try {
-    localStorage.setItem('dhatelle_user_orders', JSON.stringify(list));
-  } catch (e) {}
-  renderUserOrders();
+    const drafts = JSON.parse(localStorage.getItem('dhatelle_user_orders'));
+    return Array.isArray(drafts) ? drafts : [];
+  } catch (error) {
+    return [];
+  }
 }
 
 function removeUserOrder(orderId) {
-  playRetroSound('click');
-  let orders = loadUserOrders();
-  orders = orders.filter(o => o.order_id !== orderId);
   try {
-    localStorage.setItem('dhatelle_user_orders', JSON.stringify(orders));
-  } catch (e) {}
-  renderUserOrders();
-  showToast(`Заказ #${orderId} удален из истории.`, '🗑️');
+    const drafts = loadUserOrders().filter(order => order?.order_id !== orderId);
+    localStorage.setItem('dhatelle_user_orders', JSON.stringify(drafts));
+    renderUserOrders();
+  } catch (error) {
+    showToast('Не удалось удалить черновик.', '⚠️');
+  }
 }
 
 function clearAllUserOrders() {
-  playRetroSound('click');
-  if (confirm('Очистить всю историю ваших заказов артов?')) {
+  if (confirm('Очистить черновики из старой версии?')) {
     try {
       localStorage.removeItem('dhatelle_user_orders');
-    } catch (e) {}
-    renderUserOrders();
-    showToast('История заказов очищена.', '🗑️');
+      renderUserOrders();
+    } catch (error) {
+      showToast('Не удалось очистить черновики.', '⚠️');
+    }
   }
 }
 
 function renderUserOrders() {
   const container = document.getElementById('user-orders-list');
-  const countElem = document.getElementById('user-orders-count');
-  const clearBtn = document.getElementById('clear-orders-btn');
-  const orders = loadUserOrders();
-  if (countElem) countElem.textContent = orders.length;
-  if (clearBtn) {
-    if (orders.length > 0) clearBtn.classList.remove('hidden');
-    else clearBtn.classList.add('hidden');
-  }
+  const count = document.getElementById('user-orders-count');
+  const status = document.getElementById('order-status');
+  const tariff = document.getElementById('order-tariff');
+  const price = document.getElementById('order-price');
+  const drafts = loadUserOrders().filter(order => order && typeof order.order_id === 'string');
+  if (count) count.textContent = artOrders.length;
+  if (status) status.textContent = artOrderStatus;
+  if (tariff) tariff.textContent = artTariff?.label || 'Уточняется по профилю ToR';
+  if (price) price.textContent = artTariff && !artTariff.blocked ? `${artTariff.price} ₽` : '—';
+  document.getElementById('clear-orders-btn')?.classList.toggle('hidden', drafts.length === 0);
   if (!container) return;
 
-  if (orders.length === 0) {
-    container.innerHTML = `
-      <div style="text-align: center; padding: 12px; color: var(--text-dim); font-size: 10px;">
-        У вас пока нет активных заказов. Заполните форму выше и отправьте заявку!
-      </div>
-    `;
-    return;
-  }
-
-  container.innerHTML = orders.map(ord => `
+  const serverRows = artOrders.map(order => `
     <div class="store-row-card">
       <div class="store-row-info">
-        <b class="store-row-nick">🎨 Заказ #${escapeHtml(ord.order_id)} (${escapeHtml(ord.style)} / ${escapeHtml(ord.race)})</b>
-        <span class="store-row-time">Создан: ${escapeHtml(ord.date)} • Референсов: ${ord.references_count || 0} шт.</span>
+        <b class="store-row-nick">🎨 Заказ #${escapeHtml(order.orderId.slice(0, 8))}</b>
+        <span class="store-row-time">${escapeHtml(order.race)} · ${escapeHtml(order.style)}</span>
+        ${order.error ? `<span class="store-row-time">${escapeHtml(order.error)}</span>` : ''}
       </div>
-      <div style="display: flex; gap: 6px; align-items: center;">
-        <span class="pixel-badge gold-badge" style="font-size:7px;">В ОЧЕРЕДИ</span>
-        <button type="button" class="pixel-btn sm-btn reject-btn" onclick="removeUserOrder('${escapeHtml(ord.order_id)}')" title="Удалить этот заказ из истории" style="padding: 2px 6px; font-size: 8px;">✕</button>
-      </div>
-    </div>
-  `).join('');
+      <span class="pixel-badge gold-badge">${escapeHtml(order.label)}</span>
+    </div>`).join('');
+  const draftRows = drafts.map(draft => `
+    <div class="store-row-card">
+      <span>Черновик ${escapeHtml(draft.order_id)}</span>
+      <button type="button" class="pixel-btn sm-btn reject-btn"
+        data-draft-order="${escapeHtml(draft.order_id)}" title="Удалить локальный черновик">✕</button>
+    </div>`).join('');
+  container.innerHTML = (serverRows || '<p class="store-row-time">У вас пока нет подтверждённых заявок.</p>') + draftRows;
 }
+
 
 // ============================================================
 // MARKETPLACE & STOREFRONTS (РЫНОК С ПРЕДМЕТАМИ И ЛАВКАМИ)
@@ -1497,7 +1503,11 @@ document.addEventListener('DOMContentLoaded', () => {
   initVkAuth();
   renderProposals();
   checkAdminAccess();
-  renderUserOrders();
+  void refreshArtOrders();
+  document.getElementById('user-orders-list')?.addEventListener('click', event => {
+    const button = event.target.closest('button[data-draft-order]');
+    if (button) removeUserOrder(button.dataset.draftOrder);
+  });
   syncRemoteSubscriptions();
   refreshViewer();
   refreshOracle();
@@ -1512,6 +1522,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 function refreshAppData() {
+  void refreshArtOrders();
   void refreshMarket();
   void syncRemoteSubscriptions();
   void refreshViewer();

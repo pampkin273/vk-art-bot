@@ -24,9 +24,10 @@ def configured_app():
     secret = os.environ.get("VK_APP_SECRET", "")
     token = os.environ.get("VK_TOKEN", "")
     app_id = os.environ.get("VK_APP_ID", "54848001")
+    database = Path(os.environ.get("MARKET_DB") or data_dir / "market.sqlite3").resolve()
     config = json.loads((ROOT / "admin_config.json").read_text(encoding="utf-8"))
     app = create_app(
-        os.environ.get("MARKET_DB", str(data_dir / "market.sqlite3")),
+        database,
         secret or secrets.token_urlsafe(32),
         app_id,
         allowed_origins=os.environ.get("MARKET_ALLOWED_ORIGINS", "").split(),
@@ -34,11 +35,14 @@ def configured_app():
         serve_static=False,
         owner_id=config["superAdminId"],
         legacy_clan_settings=data_dir / "clan_settings.json",
+        orders_dir=data_dir,
     )
     missing = [name for name in ("VK_TOKEN", "VK_APP_SECRET") if not os.environ.get(name)]
 
     @web.middleware
     async def require_configuration(request, handler):
+        if request.path == "/api/orders" and request.method == "POST" and not token:
+            return web.json_response({"error": "Отправка художникам временно недоступна."}, status=503)
         if not secret and request.path.startswith("/api/") and request.method in {"POST", "DELETE"}:
             return web.json_response(
                 {"error": "Запись будет доступна после настройки ключа приложения на сервере."}, status=503
@@ -76,8 +80,10 @@ async def run():
         ).start()
         waits.append(asyncio.create_task(stop.wait()))
         if bot_enabled:
+            database = Path(os.environ.get("MARKET_DB") or Path(os.environ["DATA_DIR"]) / "market.sqlite3").resolve()
             process = await asyncio.create_subprocess_exec(
-                sys.executable, "-u", str(ROOT / "bot.py"), cwd=str(ROOT)
+                sys.executable, "-u", str(ROOT / "bot.py"), cwd=str(ROOT),
+                env={**os.environ, "ART_ORDER_DATABASE": str(database)},
             )
             child_wait = asyncio.create_task(process.wait())
             waits.append(child_wait)
